@@ -48,6 +48,12 @@ struct ChatState {
     history: Vec<History>,
     #[serde(default)]
     contacts: BTreeMap<String, String>,
+    #[serde(default)]
+    profile_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    profile_names: BTreeMap<String, String>,
+    #[serde(skip)]
+    profile_attempts: BTreeMap<String, String>,
     seen: Vec<String>,
     #[serde(skip)]
     call_notice: Option<Value>,
@@ -68,6 +74,7 @@ struct Account {
     device: DeviceId,
     password: String,
     number: Option<String>,
+    profile_key: [u8; 32],
 }
 
 fn bytes(value: &Value) -> Result<Vec<u8>, &'static str> {
@@ -102,6 +109,9 @@ fn account(value: &Value) -> Result<Account, &'static str> {
         device,
         password,
         number: value["number"].as_str().map(str::to_owned),
+        profile_key: bytes(&value["profileKey"])?
+            .try_into()
+            .map_err(|_| "Invalid own profile key")?,
     })
 }
 async fn initialize_keys(value: &Value) -> Result<ProtocolState, &'static str> {
@@ -188,6 +198,9 @@ async fn load(store: &AccountState, value: &Value) -> Result<ChatState, &'static
         pni,
         history: Vec::new(),
         contacts: BTreeMap::new(),
+        profile_keys: BTreeMap::new(),
+        profile_names: BTreeMap::new(),
+        profile_attempts: BTreeMap::new(),
         seen: Vec::new(),
         call_notice: None,
         call_signal: None,
@@ -296,6 +309,71 @@ async fn refresh_keys(
     Ok(())
 }
 
+async fn refresh_profiles(api: &Api, store: &AccountState, state: &mut ChatState) -> bool {
+    use libsignal_net_chat::grpc::profiles::AvatarCdnUrlValidationConfig;
+    use zkgroup::profiles::ProfileKey;
+    let Ok(prefixes) = serde_json::from_str::<Vec<String>>(include_str!("../cdn-urls.json")) else {
+        return false;
+    };
+    let Ok(config) = AvatarCdnUrlValidationConfig::new(prefixes) else {
+        return false;
+    };
+    let pending = state
+        .profile_keys
+        .iter()
+        .filter(|(peer, key)| {
+            !state.profile_names.contains_key(*peer)
+                && state.profile_attempts.get(*peer) != Some(*key)
+        })
+        .take(1)
+        .map(|(peer, key)| (peer.clone(), key.clone()))
+        .collect::<Vec<_>>();
+    let mut changed = false;
+    for (peer, key) in pending {
+        state.profile_attempts.insert(peer.clone(), key.clone());
+        let Some(aci) = Aci::parse_from_service_id_string(&peer) else {
+            continue;
+        };
+        let Ok(bytes) = STANDARD.decode(key) else {
+            continue;
+        };
+        let Ok(bytes) = <[u8; 32]>::try_from(bytes) else {
+            continue;
+        };
+        let key = ProfileKey::create(bytes);
+        if let Ok(Ok(Some(profile))) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            api.get_profile(aci, &key, None, &config),
+        )
+        .await
+        {
+            let address =
+                ProtocolAddress::new(peer.clone(), DeviceId::new(1).expect("primary device"));
+            let known = state
+                .aci
+                .identities
+                .get_identity(&address)
+                .await
+                .ok()
+                .flatten();
+            if known.as_ref() != Some(&profile.identity_key) {
+                continue;
+            }
+            let name = format!(
+                "{} {}",
+                profile.profile.given_name, profile.profile.family_name
+            )
+            .trim()
+            .to_owned();
+            if !name.is_empty() {
+                state.profile_names.insert(peer, name);
+                changed = true;
+            }
+        }
+    }
+    changed && store.save_chat(state).is_ok()
+}
+
 async fn resolve_username(value: &str) -> Result<Aci, &'static str> {
     let username = usernames::Username::new(value).map_err(|_| "Enter a valid Signal username")?;
     let socket = crate::network::connect(CHAT_WEBSOCKET_PATH, Box::new(|_| {}), None).await?;
@@ -355,7 +433,9 @@ fn emit(value: Value) {
     let _ = std::io::stdout().flush();
 }
 fn history(state: &ChatState) {
-    emit(json!({"event":"history", "messages": state.history,"contacts":state.contacts}));
+    let mut names = state.contacts.clone();
+    names.extend(state.profile_names.clone());
+    emit(json!({"event":"history", "messages": state.history,"contacts":names}));
 }
 fn save_message(state: &mut ChatState, item: History) {
     // Bound the local history and keep duplicate delivery records separate.
@@ -483,6 +563,22 @@ async fn receive(
         (peer, device, plain)
     };
     // Forward authenticated one-to-one call signaling to the optional native media engine.
+    if peer == account.aci.service_id_string() {
+        let source = ProtocolAddress::new(peer.clone(), remote_device);
+        let identity = protocol
+            .identities
+            .get_identity(&source)
+            .await
+            .map_err(|_| "Could not load linked device identity")?;
+        let own = protocol
+            .identities
+            .get_identity_key_pair()
+            .await
+            .map_err(|_| "Could not load own identity")?;
+        if identity.as_ref() != Some(own.identity_key()) {
+            return Err("Unexpected linked-device identity");
+        }
+    }
     if let Some(mut signal) = media_signal(
         &plaintext,
         &peer,
@@ -518,17 +614,45 @@ async fn receive(
     ) {
         state.call_notice = Some(notice);
     }
+    if peer != account.aci.service_id_string() {
+        if let Ok(content) =
+            proto::Content::decode(crate::messages::unpad(&plaintext).unwrap_or_default())
+        {
+            if let Some(proto::content::Content::DataMessage(data)) = content.content {
+                if data.group_v2.is_none() {
+                    if let Some(key) = data.profile_key.filter(|key| key.len() == 32) {
+                        let key = STANDARD.encode(key);
+                        if state.profile_keys.get(&peer) != Some(&key) {
+                            state.profile_keys.insert(peer.clone(), key);
+                            state.profile_names.remove(&peer);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Ok((body, timestamp)) = crate::messages::decode_text(&plaintext) {
         save_message(
             state,
             History {
-                peer,
+                peer: peer.clone(),
                 body,
                 timestamp,
                 outgoing: false,
                 status: "received".into(),
             },
         );
+    }
+    if peer == account.aci.service_id_string() && remote_device != account.device {
+        if let Some(item) = decode_sent_sync(&plaintext) {
+            if !state
+                .history
+                .iter()
+                .any(|old| old.outgoing && old.peer == item.peer && old.timestamp == item.timestamp)
+            {
+                save_message(state, item);
+            }
+        }
     }
     if let Some(guid) = guid {
         state.seen.push(guid);
@@ -537,6 +661,59 @@ async fn receive(
         }
     }
     Ok(())
+}
+
+fn decode_sent_sync(plaintext: &[u8]) -> Option<History> {
+    let content = proto::Content::decode(crate::messages::unpad(plaintext).ok()?).ok()?;
+    let proto::content::Content::SyncMessage(sync) = content.content? else {
+        return None;
+    };
+    let proto::sync_message::Content::Sent(sent) = sync.content? else {
+        return None;
+    };
+    let peer = service_id(
+        sent.destination_service_id_binary.as_deref(),
+        sent.destination_service_id.as_deref(),
+    )?
+    .service_id_string();
+    let (body, time) = crate::messages::decode_data_text(sent.message?).ok()?;
+    let timestamp = sent.timestamp.filter(|timestamp| *timestamp == time)?;
+    Some(History {
+        peer,
+        body,
+        timestamp,
+        outgoing: true,
+        status: "sent".into(),
+    })
+}
+
+fn sent_sync(peer: &str, body: &str, timestamp: u64) -> Result<Vec<u8>, &'static str> {
+    let destination =
+        ServiceId::parse_from_service_id_string(peer).ok_or("Invalid synced recipient")?;
+    let sent = proto::sync_message::Sent {
+        destination_service_id_binary: Some(destination.service_id_binary()),
+        timestamp: Some(timestamp),
+        message: Some(proto::DataMessage {
+            body: Some(body.to_owned()),
+            timestamp: Some(timestamp),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut rng = rand::rng();
+    let padding_len = rng.random_range(1..=512);
+    let mut padding = vec![0; padding_len];
+    rng.fill(padding.as_mut_slice());
+    let sync = proto::SyncMessage {
+        content: Some(proto::sync_message::Content::Sent(sent)),
+        padding: Some(padding),
+        ..Default::default()
+    };
+    let content = proto::Content {
+        content: Some(proto::content::Content::SyncMessage(sync)),
+        ..Default::default()
+    };
+    Ok(crate::messages::pad(&content.encode_to_vec()))
 }
 
 fn call_notice(
@@ -760,7 +937,13 @@ async fn send(
     body: &str,
 ) -> Result<(), &'static str> {
     let timestamp = now()?;
-    let plaintext = crate::messages::encode_text(body, timestamp)?;
+    let padded = crate::messages::encode_text(body, timestamp)?;
+    let mut content = proto::Content::decode(crate::messages::unpad(&padded)?)
+        .map_err(|_| "Invalid outgoing text")?;
+    if let Some(proto::content::Content::DataMessage(data)) = &mut content.content {
+        data.profile_key = Some(account.profile_key.to_vec());
+    }
+    let plaintext = crate::messages::pad(&content.encode_to_vec());
     send_payload(
         api,
         store,
@@ -770,6 +953,7 @@ async fn send(
         Some(body),
         plaintext,
         timestamp,
+        false,
     )
     .await
 }
@@ -783,11 +967,12 @@ async fn send_payload(
     body: Option<&str>,
     plaintext: Vec<u8>,
     timestamp: u64,
+    sync: bool,
 ) -> Result<(), &'static str> {
     let destination =
         ServiceId::parse_from_service_id_string(peer).ok_or("Enter a valid Signal service ID")?;
-    if destination == ServiceId::from(account.aci) {
-        return Err("Self messaging is not available yet");
+    if (destination == ServiceId::from(account.aci)) != sync {
+        return Err("Invalid message destination");
     }
     let peer = destination.service_id_string();
     let peer = peer.as_str();
@@ -795,6 +980,9 @@ async fn send_payload(
     let mut candidate = state.clone();
     // Only fetch one-time prekeys for a new account/device list or after a mismatched-device response.
     let mut devices = candidate.aci.sessions.devices(peer);
+    if sync {
+        devices.retain(|device| *device != account.device);
+    }
     let mut refresh = Vec::new();
     for attempt in 0..2 {
         if devices.is_empty() && attempt == 0 {
@@ -805,8 +993,25 @@ async fn send_payload(
             devices.clear();
             for bundle in bundles {
                 let device = bundle.device_id().map_err(|_| "Invalid recipient device")?;
+                if sync && device == account.device {
+                    continue;
+                }
                 let remote = ProtocolAddress::new(peer.into(), device);
                 let protocol = &mut candidate.aci;
+                if sync {
+                    let own = protocol
+                        .identities
+                        .get_identity_key_pair()
+                        .await
+                        .map_err(|_| "Invalid own identity")?;
+                    if bundle
+                        .identity_key()
+                        .map_err(|_| "Invalid linked-device key")?
+                        != own.identity_key()
+                    {
+                        return Err("Unexpected linked-device identity");
+                    }
+                }
                 if protocol
                     .sessions
                     .load_session(&remote)
@@ -840,6 +1045,20 @@ async fn send_payload(
                 .ok_or("Missing recipient device keys")?;
             let remote = ProtocolAddress::new(peer.into(), device);
             let protocol = &mut candidate.aci;
+            if sync {
+                let own = protocol
+                    .identities
+                    .get_identity_key_pair()
+                    .await
+                    .map_err(|_| "Invalid own identity")?;
+                if bundle
+                    .identity_key()
+                    .map_err(|_| "Invalid linked-device key")?
+                    != own.identity_key()
+                {
+                    return Err("Unexpected linked-device identity");
+                }
+            }
             process_prekey_bundle(
                 &remote,
                 &local,
@@ -902,8 +1121,16 @@ async fn send_payload(
         // Never send ciphertext before durable ratchet state. A crash may leave status unknown, but cannot roll back keys.
         store.save_chat(&candidate)?;
         *state = candidate.clone();
-        match api
-            .send_message(
+        let result = if sync {
+            api.send_sync_message(Timestamp::from_epoch_millis(timestamp), &outgoing, false)
+                .await
+                .map_err(|error| {
+                    error.flat_map_other(|mismatch| {
+                        RequestError::Other(UnsealedSendFailure::MismatchedDevices(mismatch))
+                    })
+                })
+        } else {
+            api.send_message(
                 destination,
                 Timestamp::from_epoch_millis(timestamp),
                 &outgoing,
@@ -911,7 +1138,8 @@ async fn send_payload(
                 true,
             )
             .await
-        {
+        };
+        match result {
             Ok(()) => {
                 if let Some(last) = state.history.last_mut().filter(|_| body.is_some()) {
                     last.status = "sent".into();
@@ -935,7 +1163,7 @@ async fn send_payload(
                     .into_iter()
                     .chain(mismatch.stale_devices)
                 {
-                    if !refresh.contains(&device) {
+                    if (!sync || device != account.device) && !refresh.contains(&device) {
                         refresh.push(device);
                     }
                 }
@@ -974,6 +1202,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
     let interval = std::time::Duration::from_secs(900);
     let mut key_refresh =
         tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    let mut profile_refresh = tokio::time::interval(std::time::Duration::from_secs(30));
     let (tx, mut command) = mpsc::channel::<Value>(16);
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -991,6 +1220,9 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
     history(&state);
     loop {
         tokio::select! {
+            _=profile_refresh.tick()=>{
+                if refresh_profiles(&api,store,&mut state).await{history(&state);}
+            },
             _ = key_refresh.tick() => {
                 if let Err(message)=refresh_keys(&api,store,&mut state).await { emit(json!({"event":"error","message":message})); }
             },
@@ -1008,7 +1240,19 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
             request=command.recv()=> match request {
                 Some(request) if request["command"]=="send" => {
                     let result=match (request["peer"].as_str(),request["body"].as_str()) { (Some(peer),Some(body)) => send(&api,store,&mut state,&account,peer,body).await, _=>Err("Invalid message") };
-                    if let Err(message)=result {emit(json!({"event":"error","message":message}));} history(&state);
+                    match result {
+                        Ok(()) => {
+                            if let Some(item)=state.history.last().cloned().filter(|item|item.outgoing){
+                                let sync=sent_sync(&item.peer,&item.body,item.timestamp)?;
+                                let own=account.aci.service_id_string();
+                                if send_payload(&api,store,&mut state,&account,&own,None,sync,item.timestamp,true).await.is_err(){
+                                    emit(json!({"event":"error","message":"Message sent; phone history sync unavailable"}));
+                                }
+                            }
+                        },
+                        Err(message)=>emit(json!({"event":"error","message":message})),
+                    }
+                    history(&state);
                 },
                 Some(request) if request["command"]=="resolve" => {
                     if let Some(username)=request["username"].as_str().filter(|name|name.len()<=80){
@@ -1033,7 +1277,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                 },
                 Some(request) if request["command"]=="signal" => {
                     let result=if let Some(peer)=request["peer"].as_str(){
-                        match media_message(&request){Ok(message)=>send_payload(&api,store,&mut state,&account,peer,None,call_content(message),now()?).await,Err(error)=>Err(error)}
+                        match media_message(&request){Ok(message)=>send_payload(&api,store,&mut state,&account,peer,None,call_content(message),now()?,false).await,Err(error)=>Err(error)}
                     }else{Err("Missing call recipient")};
                     emit(json!({"event":"signalResult","command":"sent","id":request["id"],"ok":result.is_ok()}));
                     if let Err(message)=result{emit(json!({"event":"error","message":message}));}
@@ -1044,7 +1288,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                             let payload = call_content(proto::CallMessage {hangup:Some(proto::call_message::Hangup{
                                 id:Some(id),r#type:Some(proto::call_message::hangup::Type::HangupNormal as i32),device_id:None
                             }),..Default::default()});
-                            match send_payload(&api,store,&mut state,&account,peer,None,payload,now()?).await {
+                            match send_payload(&api,store,&mut state,&account,peer,None,payload,now()?,false).await {
                                 Ok(()) => emit(json!({"event":"call","id":id.to_string(),"peer":peer,"state":"ended"})),
                                 Err(message) => emit(json!({"event":"error","message":message})),
                             }
@@ -1246,6 +1490,9 @@ impl Demo {
             pni: None,
             history: Vec::new(),
             contacts: BTreeMap::new(),
+            profile_keys: BTreeMap::new(),
+            profile_names: BTreeMap::new(),
+            profile_attempts: BTreeMap::new(),
             seen: Vec::new(),
             call_notice: None,
             call_signal: None,
@@ -1306,6 +1553,9 @@ impl Demo {
             pni: None,
             history: Vec::new(),
             contacts: BTreeMap::new(),
+            profile_keys: BTreeMap::new(),
+            profile_names: BTreeMap::new(),
+            profile_attempts: BTreeMap::new(),
             seen: Vec::new(),
             call_notice: None,
             call_signal: None,
@@ -1435,6 +1685,9 @@ mod tests {
             pni: None,
             history: Vec::new(),
             contacts: BTreeMap::new(),
+            profile_keys: BTreeMap::new(),
+            profile_names: BTreeMap::new(),
+            profile_attempts: BTreeMap::new(),
             seen: Vec::new(),
             call_notice: None,
             call_signal: None,
@@ -1507,6 +1760,17 @@ mod tests {
         assert_eq!(recipient.history.last().unwrap().body, "actual gRPC test");
         assert_eq!(demo.state.history.last().unwrap().status, "sent");
         socket.disconnect().await;
+    }
+
+    #[test]
+    fn sent_sync_uses_the_original_recipient_and_timestamp() {
+        let peer = "02020202-0202-0202-0202-020202020202";
+        let content = super::sent_sync(peer, "Phone message", 12345).unwrap();
+        let decoded = super::decode_sent_sync(&content).unwrap();
+        assert_eq!(decoded.peer, peer);
+        assert_eq!(decoded.body, "Phone message");
+        assert_eq!(decoded.timestamp, 12345);
+        assert!(decoded.outgoing);
     }
 
     #[tokio::test]
