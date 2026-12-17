@@ -1,5 +1,10 @@
 name: RingRTC ARMv7 media build experiment
 on:
+  push:
+    branches: ['signaljibo/standalone-port']
+    paths:
+      - '.github/workflows/ringrtc-armv7.yml'
+      - 'tools/build-ringrtc-armv7-webrtc.sh'
   workflow_dispatch:
     inputs:
       signal_tag:
@@ -18,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: signalapp/Signal-Desktop
-          ref: refs/tags/${{ inputs.signal_tag }}
+          ref: refs/tags/${{ inputs.signal_tag || 'v8.38.0' }}
           path: upstream-desktop
           persist-credentials: false
       - id: ringrtc
