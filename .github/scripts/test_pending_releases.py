@@ -20,6 +20,8 @@ class ReleaseSelectionTest(unittest.TestCase):
         result = pending(upstream, downstream, cutoff)
         self.assertEqual([row['tag'] for row in result], ['v8.39.0-beta.1'])
         self.assertTrue(result[0]['prerelease'])
+        preview = [release('signaljibo-preview-v8.38.0', '2026-12-10T22:19:00Z', prerelease=True, assets=['SignalJibo-dev.zip'])]
+        self.assertEqual([row['tag'] for row in pending(upstream, preview, cutoff, preview=True)], ['v8.39.0-beta.1'])
         self.assertEqual([row['tag'] for row in pending(upstream, [], cutoff)],
                          ['v8.38.0', 'v8.39.0-beta.1'])
         self.assertEqual([row['tag'] for row in pending(upstream, downstream, cutoff, 'v8.37.0')],

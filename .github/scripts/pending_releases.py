@@ -28,10 +28,12 @@ def releases(repository, token):
         page += 1
 
 
-def pending(upstream, downstream, since, requested=None):
-    completed = {release['tag_name'] for release in downstream
-                 if not release['draft'] and any(
-                     asset['name'] == 'SignalJibo.zip' for asset in release['assets'])}
+def pending(upstream, downstream, since, requested=None, preview=False):
+    prefix = 'signaljibo-preview-' if preview else ''
+    asset_name = 'SignalJibo-dev.zip' if preview else 'SignalJibo.zip'
+    completed = {release['tag_name'][len(prefix):] for release in downstream
+                 if release['tag_name'].startswith(prefix) and not release['draft'] and any(
+                     asset['name'] == asset_name for asset in release['assets'])}
     selected = []
     for release in upstream:
         tag = release['tag_name']
@@ -52,6 +54,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--since', required=True, help='ISO-8601 publication cutoff')
     parser.add_argument('--tag', help='Build an explicitly requested published release')
+    parser.add_argument('--preview', action='store_true', help='Select missing development preview releases')
     args = parser.parse_args()
     if args.tag and not TAG.fullmatch(args.tag):
         parser.error('invalid Signal release tag')
@@ -60,7 +63,7 @@ def main():
     if args.tag and not any(r['tag_name'] == args.tag and not r['draft'] and r['published_at'] for r in upstream):
         parser.error('requested tag is not a published Signal Desktop release')
     result = pending(upstream, releases(os.environ['GITHUB_REPOSITORY'], token),
-                     datetime.fromisoformat(args.since.replace('Z', '+00:00')), args.tag)
+                     datetime.fromisoformat(args.since.replace('Z', '+00:00')), args.tag, args.preview)
     print(json.dumps(result, separators=(',', ':')))
 
 

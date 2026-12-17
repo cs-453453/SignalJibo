@@ -1,4 +1,4 @@
-name: SignalJibo upstream compatibility
+name: SignalJibo upstream development builds
 on:
   schedule:
     - cron: '23 * * * *'
@@ -28,7 +28,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_TAG: ${{ inputs.signal_tag }}
         run: |
-          args=(--since 2026-12-10T00:00:00Z)
+          args=(--preview --since 2026-12-10T00:00:00Z)
           if [[ -n "$REQUESTED_TAG" ]]; then args+=(--tag "$REQUESTED_TAG"); fi
           if [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == pull_request ]]; then args+=(--tag v8.38.0); fi
           python3 .github/scripts/test_pending_releases.py
@@ -101,3 +101,43 @@ jobs:
           name: signaljibo-${{ matrix.release.tag }}-armv7-compatibility
           path: dist/
           if-no-files-found: error
+  publish-preview:
+    needs: [discover, native]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.discover.outputs.releases != '[]'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        release: ${{ fromJSON(needs.discover.outputs.releases) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: signaljibo-${{ matrix.release.tag }}-armv7-compatibility
+          path: dist
+      - name: Publish development preview for upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          UPSTREAM_TAG: ${{ matrix.release.tag }}
+        run: |
+          release_tag="signaljibo-preview-$UPSTREAM_TAG"
+          echo "Source release: https://github.com/signalapp/Signal-Desktop/releases/tag/$UPSTREAM_TAG" > release-notes.md
+          cat >> release-notes.md <<'NOTES'
+
+          Standalone ARMv7 development preview for Jibo. The native provisioning and face-UI compatibility tests passed. Phone linking, messaging and calls are in development.
+
+          Named source commits are recorded in upstream.json. This preview is a pre-release for testing only.
+          NOTES
+          if gh release view "$release_tag" --json isDraft --jq '.isDraft' > existing-release.json; then
+            if [[ $(cat existing-release.json) != true ]]; then
+              echo "Development preview already published"; exit 0
+            fi
+            gh release upload "$release_tag" dist/SignalJibo-dev.zip dist/upstream.json dist/compatibility.json --clobber
+          else
+            gh release create "$release_tag" dist/SignalJibo-dev.zip dist/upstream.json dist/compatibility.json \
+              --draft --prerelease --target "$GITHUB_SHA" --title "SignalJibo $UPSTREAM_TAG development preview" --notes-file release-notes.md
+          fi
+          gh release edit "$release_tag" --draft=false --prerelease --latest=false

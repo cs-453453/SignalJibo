@@ -29,7 +29,7 @@ since 2026-12-10, selects their exact tags, then reads each pinned
 The job builds the native provisioning check from the matching libsignal tag
 and runs the upstream provisioning tests, cross-builds for Jibo, runs it with
 QEMU, and uploads an ARM compatibility artifact with both upstream commit IDs.
-These artifacts include an installable development ZIP. A failed build does not publish an app. The ARM binary uses the same relocation-layout correction as TeleJibo for the robot’s archived glibc loader.
+These artifacts include an installable development ZIP. Once merged to the default branch, each successful native run publishes a corresponding clearly labeled development prerelease using a `signaljibo-preview-` tag. A failed build publishes no release. Ordinary client releases remain unavailable until the linked-device functionality is complete. The ARM binary uses the same relocation-layout correction as TeleJibo for the robot’s archived glibc loader.
 
 ## Hardware validation
 
