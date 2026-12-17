@@ -688,6 +688,9 @@ fn decode_sent_sync(plaintext: &[u8]) -> Option<History> {
 }
 
 fn sent_sync(peer: &str, body: &str, timestamp: u64) -> Result<Vec<u8>, &'static str> {
+    if body.trim().is_empty() || body.len() > 2048 || timestamp == 0 {
+        return Err("Invalid text message");
+    }
     let destination =
         ServiceId::parse_from_service_id_string(peer).ok_or("Invalid synced recipient")?;
     let sent = proto::sync_message::Sent {
@@ -937,6 +940,23 @@ async fn send(
     body: &str,
 ) -> Result<(), &'static str> {
     let timestamp = now()?;
+    let own = account.aci.service_id_string();
+    // Note to Self is an encrypted sync message to our other linked devices.
+    if ServiceId::parse_from_service_id_string(peer) == Some(ServiceId::from(account.aci)) {
+        let payload = sent_sync(&own, body, timestamp)?;
+        return send_payload(
+            api,
+            store,
+            state,
+            account,
+            &own,
+            Some(body),
+            payload,
+            timestamp,
+            true,
+        )
+        .await;
+    }
     let padded = crate::messages::encode_text(body, timestamp)?;
     let mut content = proto::Content::decode(crate::messages::unpad(&padded)?)
         .map_err(|_| "Invalid outgoing text")?;
@@ -1186,6 +1206,9 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
     let linked = store.load_linked()?;
     let account = account(&linked)?;
     let mut state = load(store, &linked).await?;
+    state
+        .contacts
+        .insert(account.aci.service_id_string(), "Note to self".into());
     for entry in &mut state.history {
         if entry.status == "sending" {
             entry.status = "unknown".into();
@@ -1242,7 +1265,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                     let result=match (request["peer"].as_str(),request["body"].as_str()) { (Some(peer),Some(body)) => send(&api,store,&mut state,&account,peer,body).await, _=>Err("Invalid message") };
                     match result {
                         Ok(()) => {
-                            if let Some(item)=state.history.last().cloned().filter(|item|item.outgoing){
+                            if let Some(item)=state.history.last().cloned().filter(|item|item.outgoing && item.peer!=account.aci.service_id_string()){
                                 let sync=sent_sync(&item.peer,&item.body,item.timestamp)?;
                                 let own=account.aci.service_id_string();
                                 if send_payload(&api,store,&mut state,&account,&own,None,sync,item.timestamp,true).await.is_err(){
@@ -1316,7 +1339,13 @@ struct Demo {
 }
 
 async fn synthetic_account(id: [u8; 16]) -> Result<(Account, ProtocolState), &'static str> {
-    let identity = IdentityKeyPair::generate(&mut rand::rng());
+    synthetic_linked_device(id, IdentityKeyPair::generate(&mut rand::rng()), 2).await
+}
+async fn synthetic_linked_device(
+    id: [u8; 16],
+    identity: IdentityKeyPair,
+    device: u8,
+) -> Result<(Account, ProtocolState), &'static str> {
     let session = crate::provisioning::ProvisioningSession::new();
     let link = session.link_url("signaljibo-synthetic")?;
     let url = url::Url::parse(&link).map_err(|_| "Synthetic QR failed")?;
@@ -1347,8 +1376,10 @@ async fn synthetic_account(id: [u8; 16]) -> Result<(Account, ProtocolState), &'s
     .map_err(|_| "Synthetic envelope failed")?;
     let prepared = crate::registration::PreparedRegistration::prepare(session.decrypt(&envelope)?)?;
     let device_id = prepared.validate_response(
-        &serde_json::to_vec(&json!({"uuid":uuid::Uuid::from_bytes(id).to_string(),"deviceId":2}))
-            .map_err(|_| "Synthetic response failed")?,
+        &serde_json::to_vec(
+            &json!({"uuid":uuid::Uuid::from_bytes(id).to_string(),"deviceId":device}),
+        )
+        .map_err(|_| "Synthetic response failed")?,
     )?;
     let value = prepared.private_state(Some(device_id))?;
     let mut protocol = initialize_keys(&value["aciKeys"]).await?;
@@ -1758,6 +1789,102 @@ mod tests {
         );
         sent.unwrap();
         assert_eq!(recipient.history.last().unwrap().body, "actual gRPC test");
+        assert_eq!(demo.state.history.last().unwrap().status, "sent");
+        socket.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn note_to_self_reaches_a_second_linked_device() {
+        use super::*;
+        use libsignal_net::chat::fake::{BodyWithTrailers, FakeChatOptions};
+        use libsignal_net_grpc::proto::chat::messages::{
+            SendMessageAuthenticatedSenderResponse, SendMessageType, SendSyncMessageRequest,
+            send_message_authenticated_sender_response,
+        };
+        let identity = IdentityKeyPair::generate(&mut rand::rng());
+        let (sender, mut protocol) = synthetic_linked_device([1; 16], identity, 2).await.unwrap();
+        let (recipient, remote) = synthetic_linked_device([1; 16], identity, 3).await.unwrap();
+        let bundle = demo_bundle(&remote, recipient.device).await.unwrap();
+        process_prekey_bundle(
+            &address(&recipient),
+            &address(&sender),
+            &mut protocol.sessions,
+            &mut protocol.identities,
+            &bundle,
+            SystemTime::now(),
+            &mut rand::rng(),
+        )
+        .await
+        .unwrap();
+        let mut demo = Demo::new().await.unwrap();
+        demo.state.aci = protocol;
+        let mut receiving = demo.state.clone();
+        receiving.aci = remote;
+        let own = sender.aci.service_id_string();
+        let folder = tempfile::tempdir().unwrap();
+        let store = AccountState::open(folder.path()).unwrap();
+        let (socket, server) = ChatConnection::new_fake(
+            tokio::runtime::Handle::current(),
+            Box::new(|_| {}),
+            FakeChatOptions::default(),
+        );
+        let api = Auth(socket.shared_h2_connection().unwrap());
+        let respond = async {
+            let mut grpc = server.grpc().await;
+            let (id, request) = grpc.receive_request().await.unwrap().unwrap();
+            assert_eq!(
+                request.uri().path(),
+                "/org.signal.chat.messages.Messages/SendSyncMessage"
+            );
+            let message = SendSyncMessageRequest::decode(&request.into_body()[5..])
+                .unwrap()
+                .messages
+                .unwrap();
+            assert_eq!(message.messages.len(), 1);
+            let encrypted = message.messages.get(&3).unwrap();
+            assert_eq!(encrypted.r#type(), SendMessageType::PrekeyMessage);
+            let envelope = proto::Envelope {
+                r#type: Some(proto::envelope::Type::PrekeyMessage as i32),
+                source_service_id: Some(own.clone()),
+                source_device_id: Some(2),
+                destination_service_id: Some(own.clone()),
+                content: Some(encrypted.payload.clone()),
+                client_timestamp: Some(message.timestamp),
+                server_guid: Some("note-to-self".into()),
+                ..Default::default()
+            };
+            receive(
+                &mut receiving,
+                &recipient,
+                &envelope.encode_to_vec(),
+                Timestamp::from_epoch_millis(message.timestamp),
+            )
+            .await
+            .unwrap();
+            let response = SendMessageAuthenticatedSenderResponse {
+                response: Some(send_message_authenticated_sender_response::Response::Success(())),
+            }
+            .encode_to_vec();
+            let mut data = vec![0];
+            data.extend_from_slice(&(response.len() as u32).to_be_bytes());
+            data.extend(response);
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            grpc.send_response(
+                id,
+                http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .body(BodyWithTrailers { data, trailers })
+                    .unwrap(),
+            )
+            .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            send(&api, &store, &mut demo.state, &sender, &own, "Robot note"),
+            respond
+        );
+        result.unwrap();
+        assert_eq!(receiving.history.last().unwrap().body, "Robot note");
         assert_eq!(demo.state.history.last().unwrap().status, "sent");
         socket.disconnect().await;
     }

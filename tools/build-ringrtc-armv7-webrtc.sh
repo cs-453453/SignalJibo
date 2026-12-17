@@ -15,6 +15,14 @@ cd "$ringrtc"
 command -v gclient >/dev/null
 bin/prepare-workspace unix
 cd src/webrtc/src
+# prepare-workspace only sets up this link when the WebRTC checkout already exists.
+# Copy the exact RingRTC headers so Siso can also discover them inside its source tree.
+if [[ -L ringrtc/rffi/api ]]; then
+    rm ringrtc/rffi/api
+fi
+mkdir -p ringrtc/rffi/api
+cp -R "$ringrtc/src/rust/src/webrtc_include/." ringrtc/rffi/api/
+test -f ringrtc/rffi/api/webrtc_common.h
 python3 build/linux/sysroot_scripts/install-sysroot.py --arch=arm
 # Match the upstream ARM64 workaround for experimental compact relocations.
 sed -i '/^[^#].*--allow-experimental-crel/ s/^/#/' build/config/compiler/BUILD.gn

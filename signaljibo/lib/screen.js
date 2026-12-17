@@ -267,7 +267,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                 if(message.event==='connected')self.chatNotice='';
                 else if(message.event==='history'){
                     self.history=Array.isArray(message.messages)?message.messages:[];self.contacts=message.contacts||{};if(self.chatNotice==='Sending…')self.chatNotice='';
-                    if(!self.peer&&self.history.length)self.peer=self.history[self.history.length-1].peer;
+                    if(!self.peer&&self.history.length)self.peer=self.history[self.history.length-1].peer;else if(!self.peer){var peers=Object.keys(self.contacts);if(peers.length===1)self.peer=peers[0];}
                 }else if(message.event==='resolved'){self.peer=message.peer;self.contacts[message.peer]=message.username;self.chatNotice='';}
                 else if(message.event==='error'){self.chatNotice=String(message.message||'Message error').slice(0,84);if(self.state==='video'&&!self.mediaSession)self.endMedia(self.chatNotice);}
                 else if(message.event==='closed'){self.chatNotice='Disconnected';self.clearIncoming();if(self.state==='video')self.endMedia('Signal disconnected');else if(self.state==='ringing')self.state='chat';}
