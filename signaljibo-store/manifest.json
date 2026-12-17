@@ -1,0 +1,10 @@
+{
+  "name": "SignalJibo",
+  "version": "0.1.2",
+  "supported": "3.2.0",
+  "type": "skill",
+  "permissions": ["run-programs"],
+  "phrases": ["signaljibo", "signal jibo", "open signal jibo"],
+  "themes": false,
+  "buttonColor": "#2C6BED #183A8B"
+}

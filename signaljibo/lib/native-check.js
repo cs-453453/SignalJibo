@@ -4,27 +4,50 @@ var childProcess = require('child_process');
 var fs = require('fs');
 var path = require('path');
 
-// Use the archived loader when BEacon installed the file without execute permission.
-function check(root, done) {
-    var binary = path.join(root, 'bin', 'signaljibo-native');
+// BEacon installs skills without execute permission. The system loader can
+// launch a dynamically linked binary directly from the read-only skill folder.
+function launch(root) {
+    var bin = path.join(root, 'bin'), binary = path.join(bin, 'signaljibo-native');
     var loader = '/lib/ld-linux-armhf.so.3';
-    var command = binary, args = ['--self-test'];
+    if (fs.statSync(binary).mode & 64) return {command: binary, args: ['--self-test']};
+    return {command: loader, args: ['--library-path', bin, binary, '--self-test']};
+}
+function check(root, done) {
+    var spec;
+    try { spec = launch(root); }
+    catch (_) { done('missing'); return function () {}; }
+    var child, timer, finished = false, stdout = '', stderr = '';
+    function finish(result, diagnostic) {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        done(result, diagnostic);
+    }
     try {
-        if (!(fs.statSync(binary).mode & 64)) {
-            command = loader;
-            args.unshift(binary);
-        }
-    } catch (_) {
-        done('missing');
+        child = childProcess.spawn(spec.command, spec.args, {env: {PATH: '/usr/bin:/bin', LANG: 'C'}, stdio: ['ignore', 'pipe', 'pipe']});
+    } catch (err) {
+        finish('failed', String(err.code || err.message).slice(0, 60));
         return function () {};
     }
-    var child = childProcess.execFile(command, args, {timeout: 15000, maxBuffer: 4096}, function (err, stdout) {
-        if (err) { done('failed'); return; }
+    child.stdout.on('data', function (data) {
+        stdout += data.toString();
+        if (stdout.length > 4096) { finish('failed', 'Native output too large'); child.kill(); }
+    });
+    child.stderr.on('data', function (data) { stderr = (stderr + data.toString()).slice(-512); });
+    child.on('error', function (err) { finish('failed', String(err.code || err.message).slice(0, 60)); });
+    child.on('close', function (code, signal) {
+        if (code !== 0) {
+            var diagnostic = stderr.trim().split('\n').pop().replace(/[^\x20-\x7e]/g, '');
+            finish('failed', diagnostic.slice(-64) || String(signal || 'Exit ' + code));
+            return;
+        }
         try {
             var value = JSON.parse(stdout);
-            done(value.event === 'compatibility' && value.provisioning_cipher === true ? 'passed' : 'failed');
-        } catch (_) { done('failed'); }
+            finish(value.event === 'compatibility' && value.provisioning_cipher === true ? 'passed' : 'failed');
+        } catch (_) { finish('failed', 'Invalid native response'); }
     });
-    return function () { child.kill(); };
+    timer = setTimeout(function () { finish('failed', 'Native check timed out'); child.kill(); }, 15000);
+    return function () { if (!finished) { finished = true; clearTimeout(timer); child.kill(); } };
 }
 module.exports = check;
+module.exports.launch = launch;

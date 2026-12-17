@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Native compatibility check for the same provisioning cipher Signal Desktop uses.
+mod provisioning;
+
 use libsignal_provisioning::{RecvProvisionCiphertextState, encrypt_provision_message};
 
 fn check_provisioning() -> Result<(), Box<dyn std::error::Error>> {
@@ -30,7 +32,7 @@ fn main() -> std::process::ExitCode {
         eprintln!("Only the native compatibility check is implemented");
         return std::process::ExitCode::FAILURE;
     }
-    if check_provisioning().is_err() {
+    if check_provisioning().is_err() || provisioning::check_port().is_err() {
         eprintln!("Native provisioning compatibility check failed");
         return std::process::ExitCode::FAILURE;
     }

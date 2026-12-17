@@ -76,7 +76,8 @@ jobs:
       - name: Cross-build for Jibo ARMv7 and glibc 2.17
         working-directory: upstream-libsignal
         run: |
-          cargo zigbuild --locked --release -p signaljibo-native --target armv7-unknown-linux-gnueabihf.2.17
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS="-C link-arg=-Wl,-T,$GITHUB_WORKSPACE/helper/tools/old-glibc-arm.ld" \
+            cargo zigbuild --locked --release -p signaljibo-native --target armv7-unknown-linux-gnueabihf.2.17
           mkdir -p ../dist
           cp target/armv7-unknown-linux-gnueabihf/release/signaljibo-native ../dist/
       - name: Verify ARM binary and run native compatibility check
@@ -92,6 +93,8 @@ jobs:
           jq -n --arg desktop "$SIGNAL_TAG" --arg libsignal "$LIBSIGNAL_VERSION" --arg desktop_sha "$(git -C upstream-desktop rev-parse HEAD)" --arg libsignal_sha "$(git -C upstream-libsignal rev-parse HEAD)" '{signalDesktop:$desktop,signalDesktopCommit:$desktop_sha,libsignal:$libsignal,libsignalCommit:$libsignal_sha}' > dist/upstream.json
       - name: Run Jibo UI tests
         run: node --test tests/signaljibo.test.mjs
+      - name: Build development skill ZIP
+        run: python3 tools/package-signaljibo.py --native dist/signaljibo-native --provenance dist/upstream.json
       - name: Upload compatibility results
         uses: actions/upload-artifact@v4
         with:

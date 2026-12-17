@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Package the development skill for a physical Jibo compatibility test."""
+import argparse
+import json
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / 'signaljibo'
+STORE = ROOT / 'signaljibo-store'
+MAX_ZIP, MAX_EXPANDED, MAX_ENTRIES = 32 * 1024 * 1024, 64 * 1024 * 1024, 1024
+
+
+def package(binary, output, provenance):
+    manifest = json.loads((STORE / 'manifest.json').read_text())
+    metadata = json.loads((SKILL / 'package.json').read_text())
+    if metadata['version'] != manifest['version']:
+        raise ValueError('skill and store versions differ')
+    data = binary.read_bytes()
+    # ELF magic, 32-bit, little-endian, e_machine = ARM (40).
+    if len(data) < 52 or data[:6] != b'\x7fELF\x01\x01' or data[18:20] != b'\x28\x00':
+        raise ValueError('expected an ARM32 ELF binary')
+    entries = {path.name: path.read_bytes() for path in STORE.iterdir() if path.is_file()}
+    entries.update({f'signaljibo/{file.relative_to(SKILL).as_posix()}': file.read_bytes()
+                    for file in SKILL.rglob('*') if file.is_file() and 'bin' not in file.relative_to(SKILL).parts})
+    entries['signaljibo/bin/signaljibo-native'] = data
+    entries['signaljibo/upstream.json'] = provenance.read_bytes()
+    entries['signaljibo/licenses/AGPL-3.0.txt'] = (ROOT / 'native/LICENSE').read_bytes()
+    entries['signaljibo/licenses/GPL-3.0.txt'] = (ROOT / 'licenses/GPL-3.0.txt').read_bytes()
+    entries['signaljibo/licenses/TELEJIBO-NOTICE.txt'] = (ROOT / 'LICENSE.md').read_bytes()
+    for file in (ROOT / 'native').rglob('*'):
+        if file.is_file() and 'target' not in file.parts:
+            entries[f'signaljibo/source/{file.relative_to(ROOT / "native").as_posix()}'] = file.read_bytes()
+    if len(entries) > MAX_ENTRIES or sum(map(len, entries.values())) > MAX_EXPANDED:
+        raise ValueError('package exceeds BEacon expanded limits')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_suffix('.tmp')
+    with zipfile.ZipFile(temporary, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+        for name, contents in sorted(entries.items()):
+            info = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = (0o100755 if name.startswith('signaljibo/bin/') else 0o100644) << 16
+            archive.writestr(info, contents)
+    if temporary.stat().st_size > MAX_ZIP:
+        temporary.unlink()
+        raise ValueError('package exceeds BEacon compressed limit')
+    temporary.replace(output)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--native', type=Path, required=True)
+    parser.add_argument('--provenance', type=Path, required=True)
+    parser.add_argument('--output', type=Path, default=ROOT / 'dist/SignalJibo-dev.zip')
+    args = parser.parse_args()
+    package(args.native, args.output, args.provenance)

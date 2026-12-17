@@ -17,6 +17,7 @@ module.exports = function createScreen(jibo, BeSkill, check) {
             this.cancel = null;
             this.generation = 0;
             this.state = 'checking';
+            this.diagnostic = '';
         }
         active() {
             var views = jibo.face.views;
@@ -56,7 +57,7 @@ module.exports = function createScreen(jibo, BeSkill, check) {
             if (!this.view || this.view.state === 'destroyed') return;
             var copy = messages[this.state];
             this.view.getComponentById('status').text = copy[0];
-            this.view.getComponentById('detail').text = copy[1];
+            this.view.getComponentById('detail').text = this.state === 'failed' && this.diagnostic ? this.diagnostic : copy[1];
             ['retry', 'retryText'].forEach(function (id) {
                 var component = this.view.getComponentById(id);
                 if (component.display) component.display.visible = this.state !== 'checking';
@@ -67,8 +68,9 @@ module.exports = function createScreen(jibo, BeSkill, check) {
             if (this.cancel) this.cancel();
             this.state = 'checking';
             this.render();
-            this.cancel = check(function (result) {
+            this.cancel = check(function (result, diagnostic) {
                 if (self.generation !== generation || !self.view) return;
+                self.diagnostic = diagnostic || '';
                 self.state = Object.prototype.hasOwnProperty.call(messages, result) ? result : 'failed';
                 self.render();
             });

@@ -8,3 +8,11 @@ license = "AGPL-3.0-only"
 [dependencies]
 libsignal-provisioning = { path = "../rust/provisioning" }
 rand = { workspace = true }
+libsignal-core = { workspace = true }
+base64 = { workspace = true }
+prost = { workspace = true }
+uuid = { workspace = true }
+url = { workspace = true }
+
+[build-dependencies]
+prost-build = { workspace = true }

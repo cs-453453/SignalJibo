@@ -23,7 +23,7 @@ def dependency(desktop):
     return version
 
 
-def stage(libsignal, native):
+def stage(libsignal, native, desktop):
     manifest = libsignal / 'Cargo.toml'
     original = manifest.read_text()
     marker = 'members = [\n'
@@ -33,6 +33,7 @@ def stage(libsignal, native):
     if destination.exists():
         raise ValueError('Use a fresh libsignal checkout')
     shutil.copytree(native, destination)
+    shutil.copy2(desktop / "protos/DeviceMessages.proto", destination / "DeviceMessages.proto")
     manifest.write_text(original.replace(marker, marker + '    "signaljibo-native",\n', 1))
 
 
@@ -47,7 +48,7 @@ def main():
         tag = subprocess.check_output(['git', '-C', str(args.libsignal), 'describe', '--exact-match', '--tags'], text=True).strip()
         if tag != 'v' + version:
             raise ValueError(f'libsignal checkout {tag} does not match Desktop dependency v{version}')
-        stage(args.libsignal, args.native)
+        stage(args.libsignal, args.native, args.desktop)
     print(version)
 
 

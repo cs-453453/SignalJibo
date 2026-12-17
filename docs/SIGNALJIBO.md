@@ -14,7 +14,7 @@ envelope, rejects an unrelated identity key, and rejects a modified envelope.
 
 The BEam view is implemented with stock labels and gradient buttons. It starts
 that native self-test locally, displays the result, and offers retry and exit.
-It is a development screen. No Signal account is created, no credentials are
+It is a development screen. The QR route and authenticated envelope decoding are taken directly from Signal Desktop’s provisioning flow and its release-specific protobuf schema. No Signal account is created, no credentials are
 requested and no messages or calls are sent. There is no installable production
 Signal client yet.
 
@@ -29,7 +29,11 @@ since 2026-12-10, selects their exact tags, then reads each pinned
 The job builds the native provisioning check from the matching libsignal tag
 and runs the upstream provisioning tests, cross-builds for Jibo, runs it with
 QEMU, and uploads an ARM compatibility artifact with both upstream commit IDs.
-These artifacts are for development. A failed build does not publish an app.
+These artifacts include an installable development ZIP. A failed build does not publish an app. The ARM binary uses the same relocation-layout correction as TeleJibo for the robot’s archived glibc loader.
+
+## Hardware validation
+
+On 2026-12-16, the v0.1.2 development skill passed the native compatibility check on a physical Jibo running BEam 3.2.2 using Signal Desktop v8.38.0 and libsignal v0.108.8. Both the QR route and encrypted provisioning envelope passed on-device.
 
 ## Remaining work before public releases
 
