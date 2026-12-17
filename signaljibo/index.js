@@ -4,4 +4,4 @@ var jibo = require('jibo');
 var BeSkill = require('@be/be-framework').BeSkill;
 var createScreen = require('./lib/screen');
 var check = require('./lib/native-check');
-module.exports = createScreen(jibo, BeSkill, function (done) { return check(__dirname, done); });
+module.exports = createScreen(jibo, BeSkill, function (mode, done) { return check(__dirname, mode, done); });

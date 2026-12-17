@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Native compatibility check for the same provisioning cipher Signal Desktop uses.
 mod provisioning;
+mod network;
 
 use libsignal_provisioning::{RecvProvisionCiphertextState, encrypt_provision_message};
 
@@ -28,8 +29,19 @@ fn check_provisioning() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> std::process::ExitCode {
-    if std::env::args().nth(1).as_deref() != Some("--self-test") {
-        eprintln!("Only the native compatibility check is implemented");
+    let argument = std::env::args().nth(1);
+    if argument.as_deref() == Some("--probe-network") {
+        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => runtime,
+            Err(_) => return std::process::ExitCode::FAILURE,
+        };
+        return match runtime.block_on(network::probe()) {
+            Ok(()) => { println!("{{\"event\":\"network\",\"connected\":true}}"); std::process::ExitCode::SUCCESS }
+            Err(error) => { eprintln!("{error}"); std::process::ExitCode::FAILURE }
+        };
+    }
+    if argument.as_deref() != Some("--self-test") {
+        eprintln!("Use --self-test or --probe-network");
         return std::process::ExitCode::FAILURE;
     }
     if check_provisioning().is_err() || provisioning::check_port().is_err() {

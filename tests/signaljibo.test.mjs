@@ -13,8 +13,8 @@ function setup() {
     };
     const checks = [];
     class BeSkill { exit() {} destroy(done) {done();} }
-    const Skill = createScreen({face: {views}}, BeSkill, done => {
-        const check = {done, cancelled: false}; checks.push(check);
+    const Skill = createScreen({face: {views}}, BeSkill, (mode, done) => {
+        const check = {mode, done, cancelled: false}; checks.push(check);
         return () => {check.cancelled = true;};
     });
     return {skill: new Skill(), checks};
@@ -26,6 +26,11 @@ test('native status never claims messaging is available', () => {
     assert.equal(skill.view.getComponentById('retry').display.visible, false);
     checks[0].done('passed');
     assert.equal(skill.view.getComponentById('status').text, 'Native check passed');
+    assert.match(skill.view.getComponentById('detail').text, /check the Signal connection/);
+    skill.runCheck('network');
+    assert.equal(checks[1].mode, 'network');
+    assert.equal(skill.state, 'connecting');
+    checks[1].done('connected');
     assert.match(skill.view.getComponentById('detail').text, /in development/);
     assert.equal(skill.view.getComponentById('retry').display.visible, true);
 });

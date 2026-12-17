@@ -6,22 +6,23 @@ var path = require('path');
 
 // BEacon installs skills without execute permission. The system loader can
 // launch a dynamically linked binary directly from the read-only skill folder.
-function launch(root) {
+function launch(root, mode) {
+    var flag = mode === 'network' ? '--probe-network' : '--self-test';
     var bin = path.join(root, 'bin'), binary = path.join(bin, 'signaljibo-native');
     var loader = '/lib/ld-linux-armhf.so.3';
-    if (fs.statSync(binary).mode & 64) return {command: binary, args: ['--self-test']};
-    return {command: loader, args: ['--library-path', bin, binary, '--self-test']};
+    if (fs.statSync(binary).mode & 64) return {command: binary, args: [flag]};
+    return {command: loader, args: ['--library-path', bin, binary, flag]};
 }
-function check(root, done) {
+function check(root, mode, done) {
     var spec;
-    try { spec = launch(root); }
+    try { spec = launch(root, mode); }
     catch (_) { done('missing'); return function () {}; }
     var child, timer, finished = false, stdout = '', stderr = '';
     function finish(result, diagnostic) {
         if (finished) return;
         finished = true;
         clearTimeout(timer);
-        done(result, diagnostic);
+        done(mode === 'network' && result === 'failed' ? 'networkFailed' : result, diagnostic);
     }
     try {
         child = childProcess.spawn(spec.command, spec.args, {env: {PATH: '/usr/bin:/bin', LANG: 'C'}, stdio: ['ignore', 'pipe', 'pipe']});
@@ -43,10 +44,11 @@ function check(root, done) {
         }
         try {
             var value = JSON.parse(stdout);
-            finish(value.event === 'compatibility' && value.provisioning_cipher === true ? 'passed' : 'failed');
+            if (mode === 'network') finish(value.event === 'network' && value.connected === true ? 'connected' : 'networkFailed');
+            else finish(value.event === 'compatibility' && value.provisioning_cipher === true ? 'passed' : 'failed');
         } catch (_) { finish('failed', 'Invalid native response'); }
     });
-    timer = setTimeout(function () { finish('failed', 'Native check timed out'); child.kill(); }, 15000);
+    timer = setTimeout(function () { finish(mode === 'network' ? 'networkFailed' : 'failed', 'Native check timed out'); child.kill(); }, mode === 'network' ? 35000 : 15000);
     return function () { if (!finished) { finished = true; clearTimeout(timer); child.kill(); } };
 }
 module.exports = check;

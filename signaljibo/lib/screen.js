@@ -6,7 +6,10 @@ var messages = {
     checking: ['Checking compatibility…', 'One moment'],
     missing: ['Development build', 'Native Signal component is missing'],
     failed: ['Could not start Signal', 'Try again after updating SignalJibo'],
-    passed: ['Native check passed', 'Phone linking and messaging are in development']
+    passed: ['Native check passed', 'Tap below to check the Signal connection'],
+    connecting: ['Connecting to Signal…', 'One moment'],
+    connected: ['Signal connection passed', 'Phone linking and messaging are in development'],
+    networkFailed: ['Could not reach Signal', 'Check Jibo’s internet connection and try again']
 };
 
 module.exports = function createScreen(jibo, BeSkill, check) {
@@ -39,9 +42,9 @@ module.exports = function createScreen(jibo, BeSkill, check) {
                 componentConfigs: [label('title', 'SignalJibo', 82, 64, '#FFFFFF'),
                     label('status', messages.checking[0], 280, 54, '#FFFFFF'),
                     label('detail', messages.checking[1], 350, 36, '#BBC6CA'),
-                    button('retry', 'retry', 405, [0x25F2FB, 0x107799], function () { self.runCheck(); }),
+                    button('retry', 'retry', 405, [0x25F2FB, 0x107799], function () { self.runCheck(['passed', 'connected', 'networkFailed'].indexOf(self.state) >= 0 ? 'network' : 'native'); }),
                     button('back', 'back', 730, [0x58586D, 0x282735], function () { self.exit({noElementsOfSurprise: true}); }),
-                    {type: 'Label', id: 'retryText', text: 'Try again', position: {x: 477, y: 610}, targetAnchor: {x: 0.5, y: 0.5}, bounds: {width: 255, height: 55}, style: {fontFamily: 'Proxima Nova Light', fontSize: 38, fill: '#FFFFFF', align: 'center'}},
+                    {type: 'Label', id: 'retryText', text: 'Try again', position: {x: 477, y: 610}, targetAnchor: {x: 0.5, y: 0.5}, bounds: {width: 320, height: 55}, style: {fontFamily: 'Proxima Nova Light', fontSize: 38, fill: '#FFFFFF', align: 'center'}},
                     {type: 'Label', id: 'backText', text: 'Back', position: {x: 802, y: 610}, targetAnchor: {x: 0.5, y: 0.5}, bounds: {width: 255, height: 55}, style: {fontFamily: 'Proxima Nova Light', fontSize: 38, fill: '#FFFFFF', align: 'center'}}]};
         }
         open() {
@@ -57,18 +60,21 @@ module.exports = function createScreen(jibo, BeSkill, check) {
             if (!this.view || this.view.state === 'destroyed') return;
             var copy = messages[this.state];
             this.view.getComponentById('status').text = copy[0];
-            this.view.getComponentById('detail').text = this.state === 'failed' && this.diagnostic ? this.diagnostic : copy[1];
+            this.view.getComponentById('detail').text = (this.state === 'failed' || this.state === 'networkFailed') && this.diagnostic ? this.diagnostic : copy[1];
+            var checking = this.state === 'checking' || this.state === 'connecting';
+            this.view.getComponentById('retryText').text = this.state === 'passed' ? 'Check connection' : 'Try again';
             ['retry', 'retryText'].forEach(function (id) {
                 var component = this.view.getComponentById(id);
-                if (component.display) component.display.visible = this.state !== 'checking';
+                if (component.display) component.display.visible = !checking;
             }, this);
         }
-        runCheck() {
+        runCheck(mode) {
+            mode = mode || 'native';
             var self = this, generation = ++this.generation;
             if (this.cancel) this.cancel();
-            this.state = 'checking';
+            this.state = mode === 'network' ? 'connecting' : 'checking';
             this.render();
-            this.cancel = check(function (result, diagnostic) {
+            this.cancel = check(mode, function (result, diagnostic) {
                 if (self.generation !== generation || !self.view) return;
                 self.diagnostic = diagnostic || '';
                 self.state = Object.prototype.hasOwnProperty.call(messages, result) ? result : 'failed';

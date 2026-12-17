@@ -52,7 +52,9 @@ jobs:
           path: upstream-desktop
           persist-credentials: false
       - id: version
-        run: echo "libsignal=$(python3 .github/scripts/prepare_upstream.py --desktop upstream-desktop)" >> "$GITHUB_OUTPUT"
+        run: |
+          libsignal=$(python3 .github/scripts/prepare_upstream.py --desktop upstream-desktop)
+          echo "libsignal=$libsignal" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: signalapp/libsignal
@@ -64,24 +66,22 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler clang libclang-dev cmake qemu-user libc6-armhf-cross libgcc-s1-armhf-cross
-          python3 -m venv "$RUNNER_TEMP/signaljibo-zig"
-          "$RUNNER_TEMP/signaljibo-zig/bin/pip" install ziglang==0.15.2
-          echo "$RUNNER_TEMP/signaljibo-zig/bin" >> "$GITHUB_PATH"
-          cargo install cargo-zigbuild --locked
-          cd upstream-libsignal
-          rustup target add armv7-unknown-linux-gnueabihf
+          zig_url=$(jq -r '.url' helper/tools/zig-lock.json)
+          zig_hash=$(jq -r '.sha256' helper/tools/zig-lock.json)
+          curl -fL "$zig_url" -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "$zig_hash  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "SIGNALJIBO_ZIG=$RUNNER_TEMP/zig-x86_64-linux-0.15.2/zig" >> "$GITHUB_ENV"
       - name: Stage native source in upstream workspace
         run: python3 .github/scripts/prepare_upstream.py --desktop upstream-desktop --libsignal upstream-libsignal
       - name: Run upstream and Jibo provisioning tests
         working-directory: upstream-libsignal
         run: cargo test -p libsignal-provisioning -p signaljibo-native
       - name: Cross-build for Jibo ARMv7 and glibc 2.17
-        working-directory: upstream-libsignal
         run: |
-          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS="-C link-arg=-Wl,-T,$GITHUB_WORKSPACE/helper/tools/old-glibc-arm.ld" \
-            cargo zigbuild --locked --release -p signaljibo-native --target armv7-unknown-linux-gnueabihf.2.17
-          mkdir -p ../dist
-          cp target/armv7-unknown-linux-gnueabihf/release/signaljibo-native ../dist/
+          python3 tools/build-signaljibo-arm.py --upstream upstream-libsignal --zig "$SIGNALJIBO_ZIG" --scratch "$RUNNER_TEMP/signaljibo-arm"
+          mkdir -p dist
+          cp upstream-libsignal/target/armv7-unknown-linux-gnueabihf/release/signaljibo-native dist/
       - name: Verify ARM binary and run native compatibility check
         env:
           SIGNAL_TAG: ${{ matrix.release.tag }}
@@ -90,8 +90,17 @@ jobs:
           set -o pipefail
           readelf -h dist/signaljibo-native
           readelf --version-info dist/signaljibo-native
+          python3 - <<'PY'
+          import re, subprocess
+          text = subprocess.check_output(["readelf", "--version-info", "dist/signaljibo-native"], text=True)
+          versions = [tuple(map(int, v.split("."))) for v in re.findall(r"GLIBC_(\d+\.\d+)", text)]
+          if not versions or max(versions) > (2, 17):
+              raise SystemExit(f"Unsupported Jibo glibc dependency: {max(versions, default=None)}")
+          PY
           qemu-arm -L /usr/arm-linux-gnueabihf dist/signaljibo-native --self-test | tee dist/compatibility.json
           jq -e '.provisioning_cipher == true' dist/compatibility.json
+          qemu-arm -L /usr/arm-linux-gnueabihf dist/signaljibo-native --probe-network | tee dist/network.json
+          jq -e '.connected == true' dist/network.json
           jq -n --arg desktop "$SIGNAL_TAG" --arg libsignal "$LIBSIGNAL_VERSION" --arg desktop_sha "$(git -C upstream-desktop rev-parse HEAD)" --arg libsignal_sha "$(git -C upstream-libsignal rev-parse HEAD)" '{signalDesktop:$desktop,signalDesktopCommit:$desktop_sha,libsignal:$libsignal,libsignalCommit:$libsignal_sha}' > dist/upstream.json
       - name: Run Jibo UI tests
         run: node --test tests/signaljibo.test.mjs
@@ -137,9 +146,9 @@ jobs:
             if [[ $(cat existing-release.json) != true ]]; then
               echo "Development preview already published"; exit 0
             fi
-            gh release upload "$release_tag" dist/SignalJibo-dev.zip dist/upstream.json dist/compatibility.json --clobber
+            gh release upload "$release_tag" dist/SignalJibo-dev.zip dist/upstream.json dist/compatibility.json dist/network.json --clobber
           else
-            gh release create "$release_tag" dist/SignalJibo-dev.zip dist/upstream.json dist/compatibility.json \
+            gh release create "$release_tag" dist/SignalJibo-dev.zip dist/upstream.json dist/compatibility.json dist/network.json \
               --draft --prerelease --target "$GITHUB_SHA" --title "SignalJibo $UPSTREAM_TAG development preview" --notes-file release-notes.md
           fi
           gh release edit "$release_tag" --draft=false --prerelease --latest=false
