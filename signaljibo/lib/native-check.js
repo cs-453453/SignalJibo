@@ -6,12 +6,14 @@ var path = require('path');
 
 // BEacon installs skills without execute permission. The system loader can
 // launch a dynamically linked binary directly from the read-only skill folder.
-function launch(root, mode) {
-    var flag = mode === 'network' ? '--probe-network' : '--self-test';
+function launch(root, mode, directory) {
+    var flag = {network: '--probe-network', link: '--link', state: '--state'}[mode] || '--self-test';
+    var args = [flag];
+    if (directory) args.push(directory);
     var bin = path.join(root, 'bin'), binary = path.join(bin, 'signaljibo-native');
     var loader = '/lib/ld-linux-armhf.so.3';
-    if (fs.statSync(binary).mode & 64) return {command: binary, args: [flag]};
-    return {command: loader, args: ['--library-path', bin, binary, flag]};
+    if (fs.statSync(binary).mode & 64) return {command: binary, args: args};
+    return {command: loader, args: ['--library-path', bin, binary].concat(args)};
 }
 function check(root, mode, done) {
     var spec;
@@ -45,7 +47,7 @@ function check(root, mode, done) {
         try {
             var value = JSON.parse(stdout);
             if (mode === 'network') finish(value.event === 'network' && value.connected === true ? 'connected' : 'networkFailed');
-            else finish(value.event === 'compatibility' && value.provisioning_cipher === true && value.registration_preparation === true ? 'passed' : 'failed');
+            else finish(value.event === 'compatibility' && value.provisioning_cipher === true && value.registration_preparation === true && value.text_encryption === true ? 'passed' : 'failed');
         } catch (_) { finish('failed', 'Invalid native response'); }
     });
     timer = setTimeout(function () { finish(mode === 'network' ? 'networkFailed' : 'failed', 'Native check timed out'); child.kill(); }, mode === 'network' ? 35000 : 15000);

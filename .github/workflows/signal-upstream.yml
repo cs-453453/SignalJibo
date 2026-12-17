@@ -98,7 +98,7 @@ jobs:
               raise SystemExit(f"Unsupported Jibo glibc dependency: {max(versions, default=None)}")
           PY
           qemu-arm -L /usr/arm-linux-gnueabihf dist/signaljibo-native --self-test | tee dist/compatibility.json
-          jq -e '.provisioning_cipher == true and .registration_preparation == true' dist/compatibility.json
+          jq -e '.provisioning_cipher == true and .registration_preparation == true and .text_encryption == true' dist/compatibility.json
           qemu-arm -L /usr/arm-linux-gnueabihf dist/signaljibo-native --probe-network | tee dist/network.json
           jq -e '.connected == true' dist/network.json
           jq -n --arg desktop "$SIGNAL_TAG" --arg libsignal "$LIBSIGNAL_VERSION" --arg desktop_sha "$(git -C upstream-desktop rev-parse HEAD)" --arg libsignal_sha "$(git -C upstream-libsignal rev-parse HEAD)" '{signalDesktop:$desktop,signalDesktopCommit:$desktop_sha,libsignal:$libsignal,libsignalCommit:$libsignal_sha}' > dist/upstream.json

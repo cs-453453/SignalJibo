@@ -26,6 +26,7 @@ def package(binary, output, provenance):
     entries['signaljibo/bin/signaljibo-native'] = data
     entries['signaljibo/upstream.json'] = provenance.read_bytes()
     entries['signaljibo/licenses/AGPL-3.0.txt'] = (ROOT / 'native/LICENSE').read_bytes()
+    entries['signaljibo/licenses/qrcode-generator-MIT.txt'] = (ROOT / 'licenses/qrcode-generator-MIT.txt').read_bytes()
     entries['signaljibo/licenses/GPL-3.0.txt'] = (ROOT / 'licenses/GPL-3.0.txt').read_bytes()
     entries['signaljibo/licenses/TELEJIBO-NOTICE.txt'] = (ROOT / 'LICENSE.md').read_bytes()
     for file in (ROOT / 'native').rglob('*'):

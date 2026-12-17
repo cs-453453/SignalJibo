@@ -33,7 +33,7 @@ def stage(libsignal, native, desktop):
     if destination.exists():
         raise ValueError('Use a fresh libsignal checkout')
     shutil.copytree(native, destination)
-    for schema in ("DeviceMessages.proto", "DeviceName.proto"):
+    for schema in ("DeviceMessages.proto", "DeviceName.proto", "SignalService.proto"):
         shutil.copy2(desktop / "protos" / schema, destination / schema)
     manifest.write_text(original.replace(marker, marker + '    "signaljibo-native",\n', 1))
 

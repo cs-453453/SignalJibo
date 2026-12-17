@@ -7,15 +7,11 @@ connection. The existing TeleJibo implementation remains the reference skill.
 
 ## Current development state
 
-The first milestone is an independently runnable native ARM provisioning cipher
-check. This is the exact `libsignal-provisioning` implementation used by Signal
-Desktop's `ProvisioningCipher.node.ts`; the Rust helper exercises a valid encrypted
-envelope, rejects an unrelated identity key, and rejects a modified envelope.
+The experimental BEam skill is installable and runs locally. It uses Signal Desktop’s exact release-specific protobuf schemas and the matching native libsignal source. It implements provisioning-envelope authentication, QR route generation, direct TLS provisioning connections, signed and post-quantum prekey generation, encrypted device names, request preparation, and private linked-account state.
 
-The BEam view is implemented with stock labels and gradient buttons. It starts the native self-test locally, displays the result, and offers a direct connection test, retry and exit. The transport uses the same libsignal networking library as Desktop. It opens Signal’s provisioning WebSocket, acknowledges the address, and disconnects without displaying a scannable QR.
-It is a development screen. The QR route and authenticated envelope decoding are taken directly from Signal Desktop’s provisioning flow and its release-specific protobuf schema. The helper also ports signed and post-quantum prekey generation, registration IDs, the device-name encryption algorithm, and the linked-device request structure, verifying the generated signatures on-device before any real account is involved. No Signal account is created, no credentials are
-requested and no messages or calls are sent. There is no installable production
-Signal client yet.
+The face interface follows TeleJibo’s native labels and gradient action buttons. The linking preview displays a real Signal provisioning QR, refreshes it, and cancels when the user leaves. The native registration request path is implemented but has not been validated with a real Signal account. Messages and calls are still in development. No production client release is available.
+
+The self-test also exercises the desktop text protobuf format, padding, PQXDH session setup, and encrypted text in both directions with synthetic identities. No real account or message is involved in these cryptographic tests.
 
 ## Upstream automation
 
@@ -30,18 +26,14 @@ These artifacts include an installable development ZIP. Once merged to the defau
 
 ## Hardware validation
 
-On 2026-12-16, the v0.1.2 development skill passed the native compatibility check on a physical Jibo running BEam 3.2.2 using Signal Desktop v8.38.0 and libsignal v0.108.8. Both the QR route and encrypted provisioning envelope passed on-device. The subsequent v0.1.3 build also passed the real Signal provisioning WebSocket connection on the same physical robot using the upstream BoringSSL transport. The v0.1.4 build also passed the registration-request preparation and signed post-quantum prekey checks on the same Jibo.
+On 2026-12-16, the v0.1.2 development skill passed the native compatibility check on a physical Jibo running BEam 3.2.2 using Signal Desktop v8.38.0 and libsignal v0.108.8. Both the QR route and encrypted provisioning envelope passed on-device. The subsequent v0.1.3 build also passed the real Signal provisioning WebSocket connection on the same physical robot using the upstream BoringSSL transport. The v0.1.4 build also passed registration-request and signed post-quantum prekey checks. Version 0.1.5 displayed a real QR and canceled the session on the same physical Jibo. Version 0.1.6 also passed the two-way encrypted text and replay rejection self-test on-device.
 
 ## Remaining work before public releases
 
-- Port the upstream `Provisioner` and `AccountManager` flows: authenticated
-  provisioning connection, QR rotation, device registration, prekeys, linked
-  account credentials and safe persistent storage. Use Signal's libsignal
-  networking and cryptography.
+- Validate actual device registration with a linked test account. Upload one-time prekeys and complete the post-registration synchronization, recovery and unlink flows.
 - Port session storage, message receiver and sender, contact and conversation
   synchronization, retry/receipt handling and identity-change verification.
-- Implement touch-first linking, conversation paging, message history and
-  composition in the native face UI. Add call support with Signal's RingRTC
+- Implement conversation paging, message history and composition in the native face UI. Add call support with Signal's RingRTC
   once its ARMv7 portability is established.
 - Verify against a real linked test account and physical Jibo, including old
   glibc compatibility, disconnects, relinking, and package size.

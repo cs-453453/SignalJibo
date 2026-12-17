@@ -3,6 +3,8 @@
 mod provisioning;
 mod network;
 mod registration;
+mod account_state;
+mod messages;
 
 use libsignal_provisioning::{RecvProvisionCiphertextState, encrypt_provision_message};
 
@@ -31,15 +33,23 @@ fn check_provisioning() -> Result<(), Box<dyn std::error::Error>> {
 
 fn main() -> std::process::ExitCode {
     let argument = std::env::args().nth(1);
-    if argument.as_deref() == Some("--probe-network") {
-        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime,
-            Err(_) => return std::process::ExitCode::FAILURE,
+    if matches!(argument.as_deref(), Some("--probe-network" | "--link" | "--state")) {
+        if argument.as_deref() == Some("--probe-network") {
+            return run_network(network::probe(), "network");
+        }
+        let Some(directory) = std::env::args_os().nth(2) else {
+            eprintln!("Account data directory required");
+            return std::process::ExitCode::FAILURE;
         };
-        return match runtime.block_on(network::probe()) {
-            Ok(()) => { println!("{{\"event\":\"network\",\"connected\":true}}"); std::process::ExitCode::SUCCESS }
-            Err(error) => { eprintln!("{error}"); std::process::ExitCode::FAILURE }
+        let store = match account_state::AccountState::open(std::path::Path::new(&directory)) {
+            Ok(store) => store,
+            Err(error) => { eprintln!("{error}"); return std::process::ExitCode::FAILURE; }
         };
+        if argument.as_deref() == Some("--state") {
+            println!("{}", serde_json::json!({"event":"state","state":store.status()}));
+            return std::process::ExitCode::SUCCESS;
+        }
+        return run_network(network::link(&store, |event| println!("{event}")), "linked");
     }
     if argument.as_deref() != Some("--self-test") {
         eprintln!("Use --self-test or --probe-network");
@@ -49,8 +59,21 @@ fn main() -> std::process::ExitCode {
         eprintln!("Native provisioning compatibility check failed");
         return std::process::ExitCode::FAILURE;
     }
-    println!("{{\"event\":\"compatibility\",\"provisioning_cipher\":true,\"registration_preparation\":true,\"messaging\":false}}");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("local crypto runtime");
+    if runtime.block_on(messages::check_text()).is_err() { eprintln!("Native text encryption test failed"); return std::process::ExitCode::FAILURE; }
+    println!("{{\"event\":\"compatibility\",\"provisioning_cipher\":true,\"registration_preparation\":true,\"text_encryption\":true,\"messaging\":false}}");
     std::process::ExitCode::SUCCESS
+}
+
+fn run_network(future: impl std::future::Future<Output = Result<(), &'static str>>, event: &str) -> std::process::ExitCode {
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(_) => return std::process::ExitCode::FAILURE,
+    };
+    match runtime.block_on(future) {
+        Ok(()) => { println!("{}", serde_json::json!({"event":event,"connected":true})); std::process::ExitCode::SUCCESS }
+        Err(error) => { eprintln!("{error}"); std::process::ExitCode::FAILURE }
+    }
 }
 
 #[cfg(test)]

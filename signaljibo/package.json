@@ -1,6 +1,6 @@
 {
   "name": "@be/signaljibo",
-  "version": "0.1.4",
+  "version": "0.1.6",
   "description": "SignalJibo standalone port for BEam (development)",
   "main": "index.js",
   "config": { "standalone": true },

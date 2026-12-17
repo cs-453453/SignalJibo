@@ -70,7 +70,7 @@ impl AccountKeys {
 
 /// Contains the private account and prekey material. Never log or send this
 /// structure; only the public upload request is meant for Signal's TLS endpoint.
-struct PreparedRegistration {
+pub struct PreparedRegistration {
     aci: Uuid,
     pni: Option<Uuid>,
     password: String,
@@ -80,7 +80,7 @@ struct PreparedRegistration {
 }
 
 impl PreparedRegistration {
-    fn prepare(provisioning: proto::ProvisionMessage) -> Result<Self, &'static str> {
+    pub fn prepare(provisioning: proto::ProvisionMessage) -> Result<Self, &'static str> {
         validate(&provisioning)?;
         let aci = service_id(provisioning.aci_binary.as_deref(), provisioning.aci.as_deref())?.ok_or("missing ACI")?;
         let pni = service_id(provisioning.pni_binary.as_deref(), provisioning.pni.as_deref())?;
@@ -90,7 +90,41 @@ impl PreparedRegistration {
         Ok(Self { aci, pni, password: STANDARD_NO_PAD.encode(password), aci_keys, pni_keys, provisioning })
     }
 
-    fn upload_request(&self) -> Result<Value, &'static str> {
+    pub fn authorization(&self) -> String {
+        format!("Basic {}", STANDARD.encode(format!("{}:{}", self.aci, self.password)))
+    }
+
+    pub fn private_state(&self, device_id: Option<u8>) -> Result<Value, &'static str> {
+        fn private_keys(keys: &AccountKeys) -> Result<Value, &'static str> {
+            Ok(json!({"identity": STANDARD.encode(keys.identity.serialize()),
+                "registrationId": keys.registration_id,
+                "signedPreKey": STANDARD.encode(keys.signed.serialize().map_err(|_| "Could not serialize signed prekey")?),
+                "kyberPreKey": STANDARD.encode(keys.kyber.serialize().map_err(|_| "Could not serialize Kyber prekey")?)}))
+        }
+        Ok(json!({"aci": self.aci.to_string(), "pni": self.pni.map(|value| value.to_string()),
+            "password": self.password, "deviceId": device_id,
+            "aciKeys": private_keys(&self.aci_keys)?,
+            "pniKeys": self.pni_keys.as_ref().map(private_keys).transpose()?,
+            "profileKey": self.provisioning.profile_key.as_ref().map(|bytes| STANDARD.encode(bytes)),
+            "masterKey": self.provisioning.master_key.as_ref().map(|bytes| STANDARD.encode(bytes)),
+            "accountEntropyPool": self.provisioning.account_entropy_pool,
+            "authCredentialSalt": self.provisioning.auth_credential_salt.as_ref().map(|bytes| STANDARD.encode(bytes)),
+            "mediaRootBackupKey": self.provisioning.media_root_backup_key.as_ref().map(|bytes| STANDARD.encode(bytes)),
+            "number": self.provisioning.number, "readReceipts": self.provisioning.read_receipts}))
+    }
+
+    pub fn validate_response(&self, body: &[u8]) -> Result<u8, &'static str> {
+        let response: Value = serde_json::from_slice(body).map_err(|_| "Invalid registration response")?;
+        let returned_aci = response["uuid"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+        let returned_pni = response["pni"].as_str().map(|id| Uuid::parse_str(id).map_err(|_| "Invalid registration PNI")).transpose()?;
+        if returned_aci != Some(self.aci) || returned_pni != self.pni {
+            return Err("Registration identity did not match the phone");
+        }
+        let device_id = response["deviceId"].as_u64().and_then(|id| u8::try_from(id).ok()).filter(|id| (2..=127).contains(id)).ok_or("Invalid linked-device ID")?;
+        Ok(device_id)
+    }
+
+    pub fn upload_request(&self) -> Result<Value, &'static str> {
         // Preserve the exact upstream field shape. Additional application-level
         // capabilities are false until their corresponding client behavior exists.
         let mut attributes = json!({"fetchesMessages": true, "name": device_name("Jibo", &self.aci_keys.identity)?,
@@ -125,6 +159,9 @@ pub fn check_registration() -> Result<(), &'static str> {
     }
     let prepared = PreparedRegistration::prepare(provision)?;
     let request = prepared.upload_request()?;
+    let response = serde_json::to_vec(&json!({"uuid":prepared.aci.to_string(),"deviceId":3})).map_err(|_| "Invalid fixture")?;
+    if prepared.validate_response(&response)? != 3 || prepared.private_state(Some(3))?["deviceId"] != 3 { return Err("Account preparation did not preserve device identity"); }
+    if prepared.validate_response(br#"{"uuid":"02020202-0202-0202-0202-020202020202","deviceId":3}"#).is_ok() { return Err("Accepted a different registration identity"); }
     if prepared.aci != Uuid::from_bytes([1; 16]) || prepared.password.len() != 22 || request.get("pniSignedPreKey").is_some() {
         return Err("incorrect registration metadata");
     }
