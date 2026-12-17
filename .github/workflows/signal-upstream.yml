@@ -1,0 +1,100 @@
+name: SignalJibo upstream compatibility
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      signal_tag:
+        description: 'Published Signal Desktop tag (empty checks all new releases)'
+        required: false
+        type: string
+  push:
+    branches: [main, 'signaljibo/**']
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: signaljibo-upstream-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    outputs:
+      releases: ${{ steps.releases.outputs.releases }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.signal_tag }}
+        run: |
+          args=(--since 2026-12-10T00:00:00Z)
+          if [[ -n "$REQUESTED_TAG" ]]; then args+=(--tag "$REQUESTED_TAG"); fi
+          if [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == pull_request ]]; then args+=(--tag v8.38.0); fi
+          python3 .github/scripts/test_pending_releases.py
+          releases=$(python3 .github/scripts/pending_releases.py "${args[@]}")
+          echo "releases=$releases" >> "$GITHUB_OUTPUT"
+  native:
+    needs: discover
+    if: needs.discover.outputs.releases != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.discover.outputs.releases) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: signalapp/Signal-Desktop
+          ref: refs/tags/${{ matrix.release.tag }}
+          path: upstream-desktop
+          persist-credentials: false
+      - id: version
+        run: echo "libsignal=$(python3 .github/scripts/prepare_upstream.py --desktop upstream-desktop)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: signalapp/libsignal
+          ref: refs/tags/v${{ steps.version.outputs.libsignal }}
+          path: upstream-libsignal
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Install ARM tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler clang libclang-dev cmake qemu-user libc6-armhf-cross libgcc-s1-armhf-cross
+          python3 -m pip install --user ziglang==0.15.2
+          cargo install cargo-zigbuild --locked
+          cd upstream-libsignal
+          rustup target add armv7-unknown-linux-gnueabihf
+      - name: Stage native source in upstream workspace
+        run: python3 .github/scripts/prepare_upstream.py --desktop upstream-desktop --libsignal upstream-libsignal
+      - name: Run upstream and Jibo provisioning tests
+        working-directory: upstream-libsignal
+        run: cargo test -p libsignal-provisioning -p signaljibo-native
+      - name: Cross-build for Jibo ARMv7 and glibc 2.17
+        working-directory: upstream-libsignal
+        run: |
+          cargo zigbuild --locked --release -p signaljibo-native --target armv7-unknown-linux-gnueabihf.2.17
+          mkdir -p ../dist
+          cp target/armv7-unknown-linux-gnueabihf/release/signaljibo-native ../dist/
+      - name: Verify ARM binary and run native compatibility check
+        env:
+          SIGNAL_TAG: ${{ matrix.release.tag }}
+          LIBSIGNAL_VERSION: ${{ steps.version.outputs.libsignal }}
+        run: |
+          set -o pipefail
+          readelf -h dist/signaljibo-native
+          readelf --version-info dist/signaljibo-native
+          qemu-arm -L /usr/arm-linux-gnueabihf dist/signaljibo-native --self-test | tee dist/compatibility.json
+          jq -e '.provisioning_cipher == true' dist/compatibility.json
+          jq -n --arg desktop "$SIGNAL_TAG" --arg libsignal "$LIBSIGNAL_VERSION" --arg desktop_sha "$(git -C upstream-desktop rev-parse HEAD)" --arg libsignal_sha "$(git -C upstream-libsignal rev-parse HEAD)" '{signalDesktop:$desktop,signalDesktopCommit:$desktop_sha,libsignal:$libsignal,libsignalCommit:$libsignal_sha}' > dist/upstream.json
+      - name: Run Jibo UI tests
+        run: node --test tests/signaljibo.test.mjs
+      - name: Upload compatibility results
+        uses: actions/upload-artifact@v4
+        with:
+          name: signaljibo-${{ matrix.release.tag }}-armv7-compatibility
+          path: dist/
+          if-no-files-found: error

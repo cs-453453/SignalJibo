@@ -1,0 +1,17 @@
+{
+  "name": "@be/signaljibo",
+  "version": "0.1.0",
+  "description": "SignalJibo standalone port for BEam (development)",
+  "main": "index.js",
+  "config": { "standalone": true },
+  "jibo": {
+    "main": "index.html",
+    "type": "asset-pack",
+    "prompt": "SignalJibo",
+    "display-name": "signaljibo"
+  },
+  "engines": { "node": ">=6.0" },
+  "dependencies": {},
+  "syncDependencies": [ "jibo", "@be/be-framework" ],
+  "license": "AGPL-3.0-only"
+}

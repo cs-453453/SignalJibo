@@ -14,3 +14,8 @@ __pycache__/
 .vscode/
 .DS_Store
 /helper/data/
+/target/
+/native/target/
+/upstream-desktop/
+/upstream-libsignal/
+/signaljibo/bin/

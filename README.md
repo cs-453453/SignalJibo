@@ -1,3 +1,9 @@
+# SignalJibo
+
+Standalone Signal client for Jibo, under development. See the [SignalJibo port and upstream build status](docs/SIGNALJIBO.md).
+
+The TeleJibo base is documented below.
+
 # TeleJibo
 
 Make and answer one-to-one Telegram video calls on Jibo. Tap a contact on his screen or ask him to call someone by name. Jibo can follow your face as you move during the call.
