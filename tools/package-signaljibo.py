@@ -2,6 +2,7 @@
 """Package the development skill for a physical Jibo compatibility test."""
 import argparse
 import json
+import re
 import zipfile
 from pathlib import Path
 
@@ -11,11 +12,15 @@ STORE = ROOT / 'signaljibo-store'
 MAX_ZIP, MAX_EXPANDED, MAX_ENTRIES = 32 * 1024 * 1024, 64 * 1024 * 1024, 1024
 
 
-def package(binary, output, provenance, media=None):
+def package(binary, output, provenance, media=None, release_version=None):
     manifest = json.loads((STORE / 'manifest.json').read_text())
     metadata = json.loads((SKILL / 'package.json').read_text())
     if metadata['version'] != manifest['version']:
         raise ValueError('skill and store versions differ')
+    if release_version is not None:
+        if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", release_version):
+            raise ValueError("invalid release-matched skill version")
+        manifest["version"] = metadata["version"] = release_version
     data = binary.read_bytes()
     # ELF magic, 32-bit, little-endian, e_machine = ARM (40).
     if len(data) < 52 or data[:6] != b'\x7fELF\x01\x01' or data[18:20] != b'\x28\x00':
@@ -28,11 +33,12 @@ def package(binary, output, provenance, media=None):
         if len(media_data)<52 or media_data[:6]!=b'\x7fELF\x01\x01' or media_data[18:20]!=b'\x28\x00':
             raise ValueError("expected an ARM32 media executable")
         manifest["permissions"].extend(["camera","microphone","jibo-apis"])
-        entries["manifest.json"]=json.dumps(manifest,indent=2).encode()
         entries["signaljibo/bin/signaljibo-media"]=media_data
         for file in (ROOT/"media-native").rglob("*"):
             if file.is_file() and "target" not in file.parts:
                 entries[f"signaljibo/media-source/{file.relative_to(ROOT/'media-native').as_posix()}"]=file.read_bytes()
+    entries["manifest.json"]=json.dumps(manifest,indent=2).encode()
+    entries["signaljibo/package.json"]=json.dumps(metadata,indent=2).encode()
     entries['signaljibo/bin/signaljibo-native'] = data
     entries['signaljibo/upstream.json'] = provenance.read_bytes()
     entries['signaljibo/licenses/AGPL-3.0.txt'] = (ROOT / 'native/LICENSE').read_bytes()
@@ -62,7 +68,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', type=Path, required=True)
     parser.add_argument('--provenance', type=Path, required=True)
+    parser.add_argument('--release-version',help='SemVer derived from the matching Signal release')
     parser.add_argument('--media', type=Path, help='Verified ARMv7 RingRTC media executable')
     parser.add_argument('--output', type=Path, default=ROOT / 'dist/SignalJibo-dev.zip')
     args = parser.parse_args()
-    package(args.native, args.output, args.provenance, args.media)
+    package(args.native, args.output, args.provenance, args.media, args.release_version)

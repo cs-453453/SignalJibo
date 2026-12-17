@@ -109,7 +109,12 @@ jobs:
       - name: Run Jibo UI tests
         run: node --test tests/signaljibo*.test.mjs
       - name: Build development skill ZIP
-        run: python3 tools/package-signaljibo.py --native dist/signaljibo-native --provenance dist/upstream.json
+        env:
+          SIGNAL_TAG: ${{ matrix.release.tag }}
+        run: |
+          version="${SIGNAL_TAG#v}"
+          if [[ "$version" == *-* ]]; then version="$version.signaljibo-preview"; else version="$version-signaljibo-preview"; fi
+          python3 tools/package-signaljibo.py --native dist/signaljibo-native --provenance dist/upstream.json --release-version "$version"
       - name: Upload compatibility results
         uses: actions/upload-artifact@v4
         with:
