@@ -220,7 +220,7 @@ jobs:
           echo "Source release: https://github.com/signalapp/Signal-Desktop/releases/tag/$UPSTREAM_TAG" > release-notes.md
           cat >> release-notes.md <<'NOTES'
 
-          Standalone ARMv7 development preview for Jibo. Native provisioning, synthetic encrypted messaging, synthetic call offers, and face-UI compatibility tests passed. Upstream RingRTC signaling tests ran with simulated media, and native WebRTC transferred generated video frames on the CI host. Live account linking and messaging are unverified; video calls are in development.
+          Standalone ARMv7 development preview for Jibo. Native provisioning, synthetic encrypted messaging, synthetic call offers, and face-UI compatibility tests passed. Upstream RingRTC signaling tests ran with simulated media, and native WebRTC transferred generated video frames on the CI host. The v8.38.0 baseline also passed physical Jibo account linking and two-way Note to Self messaging. Live messaging with other contacts and physical video calls require further verification.
 
           Named source commits are recorded in upstream.json. This preview is a pre-release for testing only.
           NOTES
