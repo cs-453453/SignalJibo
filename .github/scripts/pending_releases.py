@@ -55,6 +55,7 @@ def main():
     parser.add_argument('--since', required=True, help='ISO-8601 publication cutoff')
     parser.add_argument('--tag', help='Build an explicitly requested published release')
     parser.add_argument('--preview', action='store_true', help='Select missing development preview releases')
+    parser.add_argument('--force-check', action='store_true', help='Validate even previously published downstream releases')
     args = parser.parse_args()
     if args.tag and not TAG.fullmatch(args.tag):
         parser.error('invalid Signal release tag')
@@ -62,7 +63,8 @@ def main():
     upstream = list(releases(UPSTREAM, token))
     if args.tag and not any(r['tag_name'] == args.tag and not r['draft'] and r['published_at'] for r in upstream):
         parser.error('requested tag is not a published Signal Desktop release')
-    result = pending(upstream, releases(os.environ['GITHUB_REPOSITORY'], token),
+    downstream = [] if args.force_check else releases(os.environ['GITHUB_REPOSITORY'], token)
+    result = pending(upstream, downstream,
                      datetime.fromisoformat(args.since.replace('Z', '+00:00')), args.tag, args.preview)
     print(json.dumps(result, separators=(',', ':')))
 
