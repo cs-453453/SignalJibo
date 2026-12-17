@@ -346,10 +346,10 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                 this.videoCanvas=document.createElement('canvas');this.videoCanvas.width=320;this.videoCanvas.height=240;
                 this.videoTexture=global.PIXI.Texture.fromCanvas(this.videoCanvas);
                 this.videoSprite=new global.PIXI.Sprite(this.videoTexture);
-                this.videoSprite.position.set(240,150);this.videoSprite.width=800;this.videoSprite.height=600;
+                this.videoSprite.position.set(280,150);this.videoSprite.width=720;this.videoSprite.height=540;
                 this.view.stage.addChildAt(this.videoSprite,0);
             }
-            if(media.draw(this.videoCanvas,frame))this.videoTexture.update();
+            if(media.draw(this.videoCanvas,frame))this.videoTexture.baseTexture.update();
         }
         clearVideo(){
             if(this.videoSprite){if(this.videoSprite.parent)this.videoSprite.parent.removeChild(this.videoSprite);this.videoSprite.destroy();this.videoTexture.destroy(true);}
