@@ -45,7 +45,7 @@ function check(root, mode, done) {
         try {
             var value = JSON.parse(stdout);
             if (mode === 'network') finish(value.event === 'network' && value.connected === true ? 'connected' : 'networkFailed');
-            else finish(value.event === 'compatibility' && value.provisioning_cipher === true ? 'passed' : 'failed');
+            else finish(value.event === 'compatibility' && value.provisioning_cipher === true && value.registration_preparation === true ? 'passed' : 'failed');
         } catch (_) { finish('failed', 'Invalid native response'); }
     });
     timer = setTimeout(function () { finish(mode === 'network' ? 'networkFailed' : 'failed', 'Native check timed out'); child.kill(); }, mode === 'network' ? 35000 : 15000);

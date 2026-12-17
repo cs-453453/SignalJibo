@@ -2,6 +2,7 @@
 //! Native compatibility check for the same provisioning cipher Signal Desktop uses.
 mod provisioning;
 mod network;
+mod registration;
 
 use libsignal_provisioning::{RecvProvisionCiphertextState, encrypt_provision_message};
 
@@ -44,11 +45,11 @@ fn main() -> std::process::ExitCode {
         eprintln!("Use --self-test or --probe-network");
         return std::process::ExitCode::FAILURE;
     }
-    if check_provisioning().is_err() || provisioning::check_port().is_err() {
+    if check_provisioning().is_err() || provisioning::check_port().is_err() || registration::check_registration().is_err() {
         eprintln!("Native provisioning compatibility check failed");
         return std::process::ExitCode::FAILURE;
     }
-    println!("{{\"event\":\"compatibility\",\"provisioning_cipher\":true,\"messaging\":false}}");
+    println!("{{\"event\":\"compatibility\",\"provisioning_cipher\":true,\"registration_preparation\":true,\"messaging\":false}}");
     std::process::ExitCode::SUCCESS
 }
 

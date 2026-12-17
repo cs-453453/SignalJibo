@@ -9,7 +9,7 @@ use libsignal_provisioning::RecvProvisionCiphertextState;
 use prost::Message;
 use uuid::Uuid;
 
-mod proto {
+pub(crate) mod proto {
     include!(concat!(env!("OUT_DIR"), "/signalservice.rs"));
 }
 
@@ -41,8 +41,8 @@ impl ProvisioningSession {
     /// exact DeviceMessages.proto from the current Signal Desktop release.
     /// The session is consumed so a single key cannot accept multiple envelopes.
     pub fn decrypt(self, envelope: &[u8]) -> Result<proto::ProvisionMessage, &'static str> {
-        let plaintext = self.cipher.decrypt_envelope(envelope)
-            .map_err(|_| "invalid provisioning envelope")?;
+        let plaintext = zeroize::Zeroizing::new(self.cipher.decrypt_envelope(envelope)
+            .map_err(|_| "invalid provisioning envelope")?);
         let message = proto::ProvisionMessage::decode(plaintext.as_slice())
             .map_err(|_| "invalid provisioning message")?;
         validate(&message)?;
@@ -50,14 +50,14 @@ impl ProvisioningSession {
     }
 }
 
-fn service_id(binary: Option<&[u8]>, text: Option<&str>) -> Result<Option<Uuid>, &'static str> {
+pub(crate) fn service_id(binary: Option<&[u8]>, text: Option<&str>) -> Result<Option<Uuid>, &'static str> {
     if let Some(binary) = binary.filter(|value| !value.is_empty()) {
         return Uuid::from_slice(binary).map(Some).map_err(|_| "invalid service ID");
     }
     text.map(|value| Uuid::parse_str(value).map_err(|_| "invalid service ID")).transpose()
 }
 
-fn validate(message: &proto::ProvisionMessage) -> Result<(), &'static str> {
+pub(crate) fn validate(message: &proto::ProvisionMessage) -> Result<(), &'static str> {
     let aci = service_id(message.aci_binary.as_deref(), message.aci.as_deref())?;
     if aci.is_none() { return Err("missing ACI"); }
     let aci_key = message.aci_identity_key_private.as_deref().ok_or("missing ACI key")?;

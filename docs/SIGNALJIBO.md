@@ -13,7 +13,7 @@ Desktop's `ProvisioningCipher.node.ts`; the Rust helper exercises a valid encryp
 envelope, rejects an unrelated identity key, and rejects a modified envelope.
 
 The BEam view is implemented with stock labels and gradient buttons. It starts the native self-test locally, displays the result, and offers a direct connection test, retry and exit. The transport uses the same libsignal networking library as Desktop. It opens Signal’s provisioning WebSocket, acknowledges the address, and disconnects without displaying a scannable QR.
-It is a development screen. The QR route and authenticated envelope decoding are taken directly from Signal Desktop’s provisioning flow and its release-specific protobuf schema. No Signal account is created, no credentials are
+It is a development screen. The QR route and authenticated envelope decoding are taken directly from Signal Desktop’s provisioning flow and its release-specific protobuf schema. The helper also ports signed and post-quantum prekey generation, registration IDs, the device-name encryption algorithm, and the linked-device request structure, verifying the generated signatures on-device before any real account is involved. No Signal account is created, no credentials are
 requested and no messages or calls are sent. There is no installable production
 Signal client yet.
 
@@ -30,7 +30,7 @@ These artifacts include an installable development ZIP. Once merged to the defau
 
 ## Hardware validation
 
-On 2026-12-16, the v0.1.2 development skill passed the native compatibility check on a physical Jibo running BEam 3.2.2 using Signal Desktop v8.38.0 and libsignal v0.108.8. Both the QR route and encrypted provisioning envelope passed on-device. The subsequent v0.1.3 build also passed the real Signal provisioning WebSocket connection on the same physical robot using the upstream BoringSSL transport.
+On 2026-12-16, the v0.1.2 development skill passed the native compatibility check on a physical Jibo running BEam 3.2.2 using Signal Desktop v8.38.0 and libsignal v0.108.8. Both the QR route and encrypted provisioning envelope passed on-device. The subsequent v0.1.3 build also passed the real Signal provisioning WebSocket connection on the same physical robot using the upstream BoringSSL transport. The v0.1.4 build also passed the registration-request preparation and signed post-quantum prekey checks on the same Jibo.
 
 ## Remaining work before public releases
 
