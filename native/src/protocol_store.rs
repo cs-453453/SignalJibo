@@ -224,6 +224,10 @@ pub struct ProtocolState {
     pub prekeys: PreKeys,
     pub signed: SignedKeys,
     pub kyber: KyberKeys,
+    #[serde(default)]
+    pub next_ec_id: u32,
+    #[serde(default)]
+    pub next_kem_id: u32,
 }
 impl ProtocolState {
     pub async fn new(
@@ -242,6 +246,8 @@ impl ProtocolState {
             sessions: Sessions::default(),
             prekeys: PreKeys::default(),
             signed: SignedKeys::default(),
+            next_ec_id: 0,
+            next_kem_id: 0,
             kyber: KyberKeys {
                 keys: BTreeMap::new(),
                 last_resort,

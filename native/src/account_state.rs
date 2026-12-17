@@ -40,6 +40,12 @@ impl AccountState {
         fs::remove_file(self.pending()).map_err(|_| "Could not remove pending registration")?;
         self.sync_directory()
     }
+    pub fn lock_chat(&self) -> Result<File, &'static str> {
+        let file = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+            .open(self.directory.join("chat.lock")).map_err(|_| "Could not open chat lock")?;
+        file.try_lock().map_err(|_| "Another Signal connection is already running")?;
+        Ok(file)
+    }
     pub fn load_linked(&self) -> Result<Value, &'static str> {
         serde_json::from_reader(File::open(self.linked()).map_err(|_| "Account is not linked")?).map_err(|_| "Invalid account file")
     }
@@ -73,6 +79,15 @@ impl AccountState {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn chat_lock_prevents_parallel_ratchet_writers() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = AccountState::open(directory.path()).unwrap();
+        let lock = store.lock_chat().unwrap();
+        assert!(store.lock_chat().is_err());
+        drop(lock);
+        assert!(store.lock_chat().is_ok());
+    }
     #[test]
     fn pending_and_linked_registration_are_durable_and_private() {
         let directory = tempfile::tempdir().unwrap();

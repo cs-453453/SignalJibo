@@ -13,11 +13,13 @@ use libsignal_net::{
 };
 use libsignal_net_chat::{
     api::{
-        Auth, RequestError,
+        Auth, RequestError, Unauth,
         messages::{AuthenticatedChatApi, SingleOutboundMessage, UnsealedSendFailure},
+        usernames::UnauthenticatedChatApi,
     },
     grpc::keys::{DeviceSpecifier, PublicEcPreKey, PublicKemPreKey},
 };
+use libsignal_protocol::IdentityKeyStore;
 use libsignal_protocol::{
     Aci, CiphertextMessage, DeviceId, GenericSignedPreKey, IdentityKeyPair, KeyPair,
     KyberPreKeyRecord, KyberPreKeyStore, PreKeyRecord, PreKeyStore, ProtocolAddress, ServiceId,
@@ -30,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     io::{BufRead, Write},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -42,8 +45,9 @@ const KEY_COUNT: usize = 20;
 struct ChatState {
     aci: ProtocolState,
     pni: Option<ProtocolState>,
-    uploaded: bool,
     history: Vec<History>,
+    #[serde(default)]
+    contacts: BTreeMap<String, String>,
     seen: Vec<String>,
     #[serde(skip)]
     call_notice: Option<Value>,
@@ -109,37 +113,63 @@ async fn initialize_keys(value: &Value) -> Result<ProtocolState, &'static str> {
         .map_err(|_| "Invalid signed prekey")?;
     let kyber = KyberPreKeyRecord::deserialize(&bytes(&value["kyberPreKey"])?)
         .map_err(|_| "Invalid last resort key")?;
-    let mut state = ProtocolState::new(identity, registration, signed, kyber)
+    ProtocolState::new(identity, registration, signed, kyber)
         .await
-        .map_err(|_| "Invalid protocol keys")?;
+        .map_err(|_| "Invalid protocol keys")
+}
+
+struct KeyBatch {
+    ec: Vec<u32>,
+    kem: Vec<u32>,
+}
+async fn generate_keys(state: &mut ProtocolState) -> Result<KeyBatch, &'static str> {
+    let identity = state
+        .identities
+        .get_identity_key_pair()
+        .await
+        .map_err(|_| "Invalid local identity")?;
     let mut rng = rand::rng();
-    let ec_start = rng.random_range(1..0xffff00u32);
-    let kem_start = rng.random_range(1..0xffff00u32);
-    for i in 0..KEY_COUNT as u32 {
-        let id = (ec_start + i).into();
-        let key = PreKeyRecord::new(id, &KeyPair::generate(&mut rng));
+    if state.next_ec_id == 0 {
+        state.next_ec_id = rng.random_range(1..0xffff00u32);
+    }
+    if state.next_kem_id == 0 {
+        state.next_kem_id = rng.random_range(1..0xffff00u32);
+    }
+    let mut batch = KeyBatch {
+        ec: Vec::new(),
+        kem: Vec::new(),
+    };
+    for _ in 0..KEY_COUNT {
+        while state.prekeys.0.contains_key(&state.next_ec_id) {
+            state.next_ec_id = state.next_ec_id % 0xfffffe + 1;
+        }
+        let id = state.next_ec_id;
+        state.next_ec_id = id % 0xfffffe + 1;
+        let key = PreKeyRecord::new(id.into(), &KeyPair::generate(&mut rng));
         state
             .prekeys
-            .save_pre_key(id, &key)
+            .save_pre_key(id.into(), &key)
             .await
             .map_err(|_| "Could not save prekeys")?;
-        let mut kid = kem_start + i;
-        if kid >= state.kyber.last_resort {
-            kid += 1;
+        batch.ec.push(id);
+        while state.next_kem_id == state.kyber.last_resort
+            || state.kyber.keys.contains_key(&state.next_kem_id)
+        {
+            state.next_kem_id = state.next_kem_id % 0xfffffe + 1;
         }
-        let pq = KyberPreKeyRecord::generate(
-            kem::KeyType::Kyber1024,
-            kid.into(),
-            identity.private_key(),
-        )
-        .map_err(|_| "Could not generate Kyber key")?;
+        let id = state.next_kem_id;
+        state.next_kem_id = id % 0xfffffe + 1;
+        let key =
+            KyberPreKeyRecord::generate(kem::KeyType::Kyber1024, id.into(), identity.private_key())
+                .map_err(|_| "Could not generate Kyber key")?;
         state
             .kyber
-            .save_kyber_pre_key(kid.into(), &pq)
+            .save_kyber_pre_key(id.into(), &key)
             .await
             .map_err(|_| "Could not save Kyber keys")?;
+        batch.kem.push(id);
     }
-    Ok(state)
+    Ok(batch)
 }
 async fn load(store: &AccountState, value: &Value) -> Result<ChatState, &'static str> {
     if let Some(state) = store.load_chat()? {
@@ -154,8 +184,8 @@ async fn load(store: &AccountState, value: &Value) -> Result<ChatState, &'static
     let state = ChatState {
         aci,
         pni,
-        uploaded: false,
         history: Vec::new(),
+        contacts: BTreeMap::new(),
         seen: Vec::new(),
         call_notice: None,
     };
@@ -166,11 +196,13 @@ async fn upload_keys(
     api: &Api,
     kind: ServiceIdKind,
     state: &ProtocolState,
+    batch: &KeyBatch,
 ) -> Result<(), &'static str> {
     let ec: Vec<_> = state
         .prekeys
         .0
         .iter()
+        .filter(|(id, _)| batch.ec.contains(id))
         .map(|(id, s)| -> Result<_, &'static str> {
             let record =
                 PreKeyRecord::deserialize(&STANDARD.decode(s).map_err(|_| "Invalid local key")?)
@@ -182,7 +214,7 @@ async fn upload_keys(
         .kyber
         .keys
         .iter()
-        .filter(|(id, _)| **id != state.kyber.last_resort)
+        .filter(|(id, _)| batch.kem.contains(id))
         .map(|(id, s)| -> Result<_, &'static str> {
             let record = KyberPreKeyRecord::deserialize(
                 &STANDARD.decode(s).map_err(|_| "Invalid local KEM key")?,
@@ -220,6 +252,63 @@ async fn upload_keys(
     }
     Ok(())
 }
+async fn refresh_keys(
+    api: &Api,
+    store: &AccountState,
+    state: &mut ChatState,
+) -> Result<(), &'static str> {
+    let counts = api
+        .get_pre_key_count()
+        .await
+        .map_err(|_| "Could not check Signal prekeys")?;
+    let aci = if counts.aci_ec_pre_key_count < 5 || counts.aci_kem_pre_key_count < 5 {
+        Some(generate_keys(&mut state.aci).await?)
+    } else {
+        None
+    };
+    let pni = if let Some(protocol) = &mut state.pni {
+        if counts.pni_ec_pre_key_count < 5 || counts.pni_kem_pre_key_count < 5 {
+            Some(generate_keys(protocol).await?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // Persist newly generated private keys before uploading public halves. Old
+    // private keys remain available for messages encrypted before replacement.
+    store.save_chat(state)?;
+    if let Some(batch) = aci {
+        upload_keys(api, ServiceIdKind::Aci, &state.aci, &batch).await?;
+    }
+    if let Some(batch) = pni {
+        upload_keys(
+            api,
+            ServiceIdKind::Pni,
+            state.pni.as_ref().ok_or("Missing PNI keys")?,
+            &batch,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn resolve_username(value: &str) -> Result<Aci, &'static str> {
+    let username = usernames::Username::new(value).map_err(|_| "Enter a valid Signal username")?;
+    let socket = crate::network::connect(CHAT_WEBSOCKET_PATH, Box::new(|_| {}), None).await?;
+    let api = Unauth(
+        socket
+            .shared_h2_connection()
+            .ok_or("Signal username lookup unavailable")?,
+    );
+    let result = api
+        .look_up_username_hash(&username.hash())
+        .await
+        .map_err(|_| "Could not look up username");
+    socket.disconnect().await;
+    result?.ok_or("Signal username not found")
+}
+
 async fn connection(
     account: &Account,
 ) -> Result<(ChatConnection, mpsc::Receiver<ServerEvent>), &'static str> {
@@ -263,7 +352,7 @@ fn emit(value: Value) {
     let _ = std::io::stdout().flush();
 }
 fn history(state: &ChatState) {
-    emit(json!({"event":"history", "messages": state.history}));
+    emit(json!({"event":"history", "messages": state.history,"contacts":state.contacts}));
 }
 fn save_message(state: &mut ChatState, item: History) {
     // Bound the local history and keep duplicate delivery records separate.
@@ -669,6 +758,7 @@ async fn send_payload(
 }
 
 pub async fn run(store: &AccountState) -> Result<(), &'static str> {
+    let _lock = store.lock_chat()?;
     let linked = store.load_linked()?;
     let account = account(&linked)?;
     let mut state = load(store, &linked).await?;
@@ -684,14 +774,10 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
             .shared_h2_connection()
             .ok_or("Signal gRPC connection unavailable")?,
     );
-    if !state.uploaded {
-        upload_keys(&api, ServiceIdKind::Aci, &state.aci).await?;
-        if let Some(pni) = &state.pni {
-            upload_keys(&api, ServiceIdKind::Pni, pni).await?;
-        }
-        state.uploaded = true;
-        store.save_chat(&state)?;
-    }
+    refresh_keys(&api, store, &mut state).await?;
+    let interval = std::time::Duration::from_secs(900);
+    let mut key_refresh =
+        tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     let (tx, mut command) = mpsc::channel::<Value>(16);
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -709,6 +795,9 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
     history(&state);
     loop {
         tokio::select! {
+            _ = key_refresh.tick() => {
+                if let Err(message)=refresh_keys(&api,store,&mut state).await { emit(json!({"event":"error","message":message})); }
+            },
             event = events.recv() => match event {
                 Some(ServerEvent::IncomingMessage{envelope,server_delivery_timestamp,send_ack,..}) => {
                     let mut candidate=state.clone();
@@ -724,6 +813,21 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                 Some(request) if request["command"]=="send" => {
                     let result=match (request["peer"].as_str(),request["body"].as_str()) { (Some(peer),Some(body)) => send(&api,store,&mut state,&account,peer,body).await, _=>Err("Invalid message") };
                     if let Err(message)=result {emit(json!({"event":"error","message":message}));} history(&state);
+                },
+                Some(request) if request["command"]=="resolve" => {
+                    if let Some(username)=request["username"].as_str().filter(|name|name.len()<=80){
+                        match resolve_username(username).await {
+                            Ok(aci) => {
+                                let peer=aci.service_id_string();
+                                state.contacts.retain(|id, name|id==&peer || !name.eq_ignore_ascii_case(username));
+                                state.contacts.insert(peer.clone(),username.to_owned());
+                                store.save_chat(&state)?;
+                                emit(json!({"event":"resolved","peer":peer,"username":username}));
+                                history(&state);
+                            },
+                            Err(message)=>emit(json!({"event":"error","message":message}))
+                        }
+                    }
                 },
                 Some(request) if request["command"]=="call" => {
                     if request["action"] == "decline" {
@@ -794,7 +898,9 @@ async fn synthetic_account(id: [u8; 16]) -> Result<(Account, ProtocolState), &'s
             .map_err(|_| "Synthetic response failed")?,
     )?;
     let value = prepared.private_state(Some(device_id))?;
-    Ok((account(&value)?, initialize_keys(&value["aciKeys"]).await?))
+    let mut protocol = initialize_keys(&value["aciKeys"]).await?;
+    generate_keys(&mut protocol).await?;
+    Ok((account(&value)?, protocol))
 }
 
 async fn demo_bundle(
@@ -929,8 +1035,8 @@ impl Demo {
         let mut state = ChatState {
             aci,
             pni: None,
-            uploaded: true,
             history: Vec::new(),
+            contacts: BTreeMap::new(),
             seen: Vec::new(),
             call_notice: None,
         };
@@ -988,8 +1094,8 @@ impl Demo {
         let mut recipient = ChatState {
             aci: self.remote.clone(),
             pni: None,
-            uploaded: true,
             history: Vec::new(),
+            contacts: BTreeMap::new(),
             seen: Vec::new(),
             call_notice: None,
         };
@@ -1094,6 +1200,111 @@ pub async fn demo() -> Result<(), &'static str> {
 }
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn authenticated_grpc_message_reaches_synthetic_recipient() {
+        use super::*;
+        use libsignal_net::chat::fake::{BodyWithTrailers, FakeChatOptions};
+        use libsignal_net_grpc::proto::chat::messages::{
+            SendAuthenticatedSenderMessageRequest, SendMessageAuthenticatedSenderResponse,
+            SendMessageType, send_message_authenticated_sender_response,
+        };
+        let mut demo = Demo::new().await.unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let store = AccountState::open(folder.path()).unwrap();
+        let (socket, remote) = ChatConnection::new_fake(
+            tokio::runtime::Handle::current(),
+            Box::new(|_| {}),
+            FakeChatOptions::default(),
+        );
+        let api = Auth(socket.shared_h2_connection().unwrap());
+        let mut recipient = ChatState {
+            aci: demo.remote.clone(),
+            pni: None,
+            history: Vec::new(),
+            contacts: BTreeMap::new(),
+            seen: Vec::new(),
+            call_notice: None,
+        };
+        let peer = demo.peer.aci.service_id_string();
+        let respond = async {
+            let mut grpc = remote.grpc().await;
+            let (id, request) = grpc.receive_request().await.unwrap().unwrap();
+            assert_eq!(
+                request.uri().path(),
+                "/org.signal.chat.messages.Messages/SendMessage"
+            );
+            let body = request.into_body();
+            let framed = SendAuthenticatedSenderMessageRequest::decode(&body[5..]).unwrap();
+            let bundle = framed.messages.unwrap();
+            let encrypted = bundle.messages.get(&u32::from(demo.peer.device)).unwrap();
+            let kind = match encrypted.r#type() {
+                SendMessageType::PrekeyMessage => proto::envelope::Type::PrekeyMessage,
+                SendMessageType::DoubleRatchet => proto::envelope::Type::DoubleRatchet,
+                _ => panic!("unexpected message type"),
+            };
+            let envelope = proto::Envelope {
+                r#type: Some(kind as i32),
+                source_service_id: Some(demo.account.aci.service_id_string()),
+                source_device_id: Some(u32::from(demo.account.device)),
+                destination_service_id: Some(peer.clone()),
+                content: Some(encrypted.payload.clone()),
+                client_timestamp: Some(bundle.timestamp),
+                server_guid: Some("synthetic-grpc".into()),
+                ..Default::default()
+            };
+            receive(
+                &mut recipient,
+                &demo.peer,
+                &envelope.encode_to_vec(),
+                Timestamp::from_epoch_millis(bundle.timestamp),
+            )
+            .await
+            .unwrap();
+            let response = SendMessageAuthenticatedSenderResponse {
+                response: Some(send_message_authenticated_sender_response::Response::Success(())),
+            }
+            .encode_to_vec();
+            let mut data = vec![0];
+            data.extend_from_slice(&(response.len() as u32).to_be_bytes());
+            data.extend(response);
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            grpc.send_response(
+                id,
+                http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .body(BodyWithTrailers { data, trailers })
+                    .unwrap(),
+            )
+            .unwrap();
+        };
+        let (sent, ()) = tokio::join!(
+            send(
+                &api,
+                &store,
+                &mut demo.state,
+                &demo.account,
+                &peer,
+                "actual gRPC test"
+            ),
+            respond
+        );
+        sent.unwrap();
+        assert_eq!(recipient.history.last().unwrap().body, "actual gRPC test");
+        assert_eq!(demo.state.history.last().unwrap().status, "sent");
+        socket.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn refreshed_prekeys_keep_prior_messages_decryptable() {
+        let mut demo = super::Demo::new().await.unwrap();
+        let before_ec = demo.remote.prekeys.0.keys().copied().collect::<Vec<_>>();
+        let before_kem = demo.remote.kyber.keys.keys().copied().collect::<Vec<_>>();
+        let batch = super::generate_keys(&mut demo.remote).await.unwrap();
+        assert!(batch.ec.iter().all(|id| !before_ec.contains(id)));
+        assert!(batch.kem.iter().all(|id| !before_kem.contains(id)));
+        demo.exchange("Sent to old prekeys").await.unwrap();
+    }
     #[tokio::test]
     async fn encrypted_offer_wakes_the_call_surface() {
         let mut demo = super::Demo::new().await.unwrap();

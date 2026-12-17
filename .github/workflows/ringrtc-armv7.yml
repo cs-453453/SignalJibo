@@ -1,0 +1,54 @@
+name: RingRTC ARMv7 media build experiment
+on:
+  workflow_dispatch:
+    inputs:
+      signal_tag:
+        description: Exact released Signal Desktop tag
+        type: string
+        required: true
+        default: v8.38.0
+permissions:
+  contents: read
+jobs:
+  webrtc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: signalapp/Signal-Desktop
+          ref: refs/tags/${{ inputs.signal_tag }}
+          path: upstream-desktop
+          persist-credentials: false
+      - id: ringrtc
+        run: |
+          version=$(jq -r '.dependencies["@signalapp/ringrtc"]' upstream-desktop/package.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: signalapp/ringrtc
+          ref: refs/tags/${{ steps.ringrtc.outputs.tag }}
+          path: upstream-ringrtc
+          persist-credentials: false
+      - name: Install Linux WebRTC cross-build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git curl wget python3 ninja-build libpulse-dev libglib2.0-dev pkg-config protobuf-compiler
+          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
+          echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
+          df -h .
+      - name: Build Signal WebRTC for ARMv7 hard-float
+        run: tools/build-ringrtc-armv7-webrtc.sh upstream-ringrtc
+      - name: Inspect resulting archive
+        run: |
+          readelf -h upstream-ringrtc/out/signaljibo-armv7/libwebrtc.a > "$RUNNER_TEMP/webrtc-elf.txt"
+          grep -m1 -E 'Class: +ELF32' "$RUNNER_TEMP/webrtc-elf.txt"
+          grep -m1 -E 'Machine: +ARM' "$RUNNER_TEMP/webrtc-elf.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-webrtc-armv7
+          path: |
+            upstream-ringrtc/out/signaljibo-armv7/
+            ${{ runner.temp }}/webrtc-elf.txt

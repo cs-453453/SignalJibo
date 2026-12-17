@@ -149,8 +149,46 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
           cargo test --locked -p ringrtc --features sim --test incoming --test outgoing
+  ringrtc-video:
+    needs: discover
+    if: needs.discover.outputs.releases != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.discover.outputs.releases) }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: signalapp/Signal-Desktop
+          ref: refs/tags/${{ matrix.release.tag }}
+          path: upstream-desktop
+          persist-credentials: false
+      - id: ringrtc
+        run: |
+          version=$(jq -r '.dependencies["@signalapp/ringrtc"]' upstream-desktop/package.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: signalapp/ringrtc
+          ref: refs/tags/${{ steps.ringrtc.outputs.tag }}
+          path: upstream-ringrtc
+          persist-credentials: false
+      - name: Test native WebRTC with generated video and disabled audio devices
+        run: |
+          brew list --versions coreutils || brew install coreutils
+          brew list --versions protobuf || brew install protobuf
+          python3 tools/check-ringrtc-video.py --ringrtc upstream-ringrtc --log "$RUNNER_TEMP/ringrtc-video.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ringrtc-${{ matrix.release.tag }}-host-video
+          path: ${{ runner.temp }}/ringrtc-video.log
   publish-preview:
-    needs: [discover, native, ringrtc]
+    needs: [discover, native, ringrtc, ringrtc-video]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.discover.outputs.releases != '[]'
     permissions:
       contents: write
@@ -175,7 +213,7 @@ jobs:
           echo "Source release: https://github.com/signalapp/Signal-Desktop/releases/tag/$UPSTREAM_TAG" > release-notes.md
           cat >> release-notes.md <<'NOTES'
 
-          Standalone ARMv7 development preview for Jibo. Native provisioning, synthetic encrypted messaging, synthetic call offers, and face-UI compatibility tests passed. Upstream RingRTC signaling tests ran with simulated media. Live account linking and messaging are unverified; video calls are in development.
+          Standalone ARMv7 development preview for Jibo. Native provisioning, synthetic encrypted messaging, synthetic call offers, and face-UI compatibility tests passed. Upstream RingRTC signaling tests ran with simulated media, and native WebRTC transferred generated video frames on the CI host. Live account linking and messaging are unverified; video calls are in development.
 
           Named source commits are recorded in upstream.json. This preview is a pre-release for testing only.
           NOTES

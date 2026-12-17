@@ -20,8 +20,8 @@ function setup() {
         const operation = {mode, event, cancelled: false}; accountEvents.push(operation);
         return () => {operation.cancelled = true;};
     }, (demo, event) => {
-        const session = {demo, event, messages: [], calls: [], closed: false}; chats.push(session);
-        return {close() {session.closed = true;}, send(peer, body) {session.messages.push({peer, body});}, call(id,peer,action){session.calls.push({id,peer,action});}};
+        const session = {demo, event, messages: [], calls: [], resolutions: [], closed: false}; chats.push(session);
+        return {close() {session.closed = true;}, send(peer, body) {session.messages.push({peer, body});}, call(id,peer,action){session.calls.push({id,peer,action});}, resolve(username){session.resolutions.push(username);}};
     });
     return {skill: new Skill(), checks, accountEvents, chats};
 }
@@ -130,5 +130,22 @@ test('live incoming preview has a touch decline but no unsupported video answer'
     assert.equal(skill.view.getComponentById('callAccept').display.visible,false);
     skill.view.getComponentById('callDecline').action.data.callback();
     assert.deepEqual(chat.calls,[{id:'100',peer:'live-peer',action:'decline'}]);
+    skill.close();
+});
+
+test('username lookup displays a friendly contact and selects the resolved recipient', () => {
+    const {skill, checks, chats} = setup();
+    skill.open(); checks[0].done('passed'); skill.startChat(false);
+    const chat=chats[0];
+    skill.beginKeyboard('peer');
+    for (const key of 'alex.01') skill.typeKey(key);
+    skill.finishKeyboard();
+    assert.deepEqual(chat.resolutions,['alex.01']);
+    const peer='01010101-0101-0101-0101-010101010101';
+    chat.event({event:'resolved',peer,username:'alex.01'});
+    chat.event({event:'history',messages:[],contacts:{[peer]:'alex.01'}});
+    assert.equal(skill.peer,peer);
+    assert.equal(skill.view.getComponentById('chPeer').text,'alex.01');
+    assert.match(skill.view.getComponentById('chContactLabel0').text,/alex.01/);
     skill.close();
 });

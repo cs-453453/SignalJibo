@@ -59,6 +59,7 @@ function create(root, launch) {
             var closed = false;
             return {
                 send: function (peer, body) { if (child) child.send(peer, body); },
+                resolve: function (username) { if (child) child.resolve(username); },
                 call: function (id, peer, action) { if (child) child.call(id, peer, action); },
                 close: function () {
                     if (closed) return;

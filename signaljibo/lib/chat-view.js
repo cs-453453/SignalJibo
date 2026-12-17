@@ -9,7 +9,7 @@ var KEY_NAMES=['keyTitle','keyText','keyDone','keyCancel','keyErase','keySpace',
 for(var r=0;r<4;r++)for(var c=0;c<10;c++)KEY_NAMES.push('key'+r+c,'keyLabel'+r+c);
 function cut(text,limit){ text=String(text||'').replace(/[\r\n\t]+/g,' '); return text.length>limit ? text.slice(0,limit-1)+'…':text; }
 function label(component,text){if(component)component.text=text||' ';}
-function name(peer,demo){return demo?'Test contact':cut(peer,14);}
+function name(peer,self){return self.demo?'Test contact':cut(self.contacts[peer]||peer,22);}
 module.exports={
     names:NAMES, keys:KEY_NAMES,
     components:function(views,self,labelDef,buttonDef,ownIcon){
@@ -42,10 +42,10 @@ module.exports={
         var view=self.view;
         function set(id,value){label(view.getComponentById(id),value);}
         if(self.state==='keyboard'){
-            set('keyTitle',self.keyboardMode==='peer'?'Recipient Signal ID':'Write a message');
+            set('keyTitle',self.keyboardMode==='peer'?'Signal username or ID':'Write a message');
             set('keyText',cut(self.draft,85)||'Tap keys to type');
             set('keyDoneLabel',self.keyboardMode==='peer'?'Open':'Send');
-            for(var r=0;r<4;r++)for(var c=0;c<10;c++)set('keyLabel'+r+c,self.upper?KEYS[r].charAt(c).toUpperCase():KEYS[r].charAt(c));
+            for(var r=0;r<4;r++)for(var c=0;c<10;c++)set('keyLabel'+r+c,self.upper?(KEYS[r].charAt(c)==='-'?'_':KEYS[r].charAt(c).toUpperCase()):KEYS[r].charAt(c));
             return;
         }
         set('chTitle',self.demo?'Test messages':'Signal messages');
@@ -54,10 +54,10 @@ module.exports={
         self.show('chBackground',self.demo&&self.canTestBackground);self.show('chBackgroundLabel',self.demo&&self.canTestBackground);
         self.show('chTestCall',self.demo);self.show('chTestCallLabel',self.demo);
         self.show('chNew',!self.demo);self.show('chNewLabel',!self.demo);
-        for(var i=0;i<4;i++){var peer=peers[start+i];self.show('chContact'+i,!!peer);set('chContactLabel'+i,peer?((peer===self.peer?'› ':'')+name(peer,self.demo)):' ');}
+        for(var i=0;i<4;i++){var peer=peers[start+i];self.show('chContact'+i,!!peer);set('chContactLabel'+i,peer?((peer===self.peer?'› ':'')+name(peer,self)):' ');}
         if(self.demo){self.show('chOlder',false);self.show('chOlderLabel',false);self.show('chNewer',false);self.show('chNewerLabel',false);}
         set('chPage',self.demo?' ':peers.length?String(start+1)+'–'+Math.min(start+4,peers.length)+' of '+peers.length:'No conversations');
-        set('chPeer',self.peer?name(self.peer,self.demo):'Choose a conversation');
+        set('chPeer',self.peer?name(self.peer,self):'Choose a conversation');
         var items=self.history.filter(function(m){return m.peer===self.peer;}).slice(-5);
         for(i=0;i<5;i++){var item=items[i];set('chLine'+i,item?cut((item.outgoing?'You: ':'Them: ')+item.body+((item.status==='unknown'||item.status==='sending')?' (unconfirmed)':''),49):' ');}
         set('chDraft',self.peer?'Tap Write message to reply':'Messages appear after a contact writes to you');

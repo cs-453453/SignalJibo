@@ -37,7 +37,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             this.qr = null;
             this.qrSprite = null;
             this.qrTexture = null;
-            this.history = []; this.peer = null; this.contactPage = 0; this.chatNotice = ''; this.chatSession = null; this.draft = ''; this.demo = false; this.upper = false; this.canTestBackground=!!backgroundTest;
+            this.history = []; this.contacts={}; this.peer = null; this.contactPage = 0; this.chatNotice = ''; this.chatSession = null; this.draft = ''; this.demo = false; this.upper = false; this.canTestBackground=!!backgroundTest;
             this.incoming = null; this.callTimer = null;
             this.ringTone = new CallTone(jibo,{warn:function(){}},{src:'jibo-anim-db-animations://audio/device/ds_double_pulse_01.m4a',volume:0.7});
         }
@@ -115,7 +115,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                 self.clearQr();
                 if(isCall){
                     this.view.getComponentById('callTitle').text = this.demo ? 'Test incoming call' : (this.incoming.video?'Incoming video call':'Incoming audio call');
-                    this.view.getComponentById('callPeer').text = this.demo ? 'Test contact' : String(this.incoming.peer).slice(0,36);
+                    this.view.getComponentById('callPeer').text = this.demo ? 'Test contact' : String(this.contacts[this.incoming.peer]||this.incoming.peer).slice(0,36);
                     this.view.getComponentById('callHint').text = this.demo ? 'Synthetic call • tap to respond' : 'Video engine is still in development';
                     self.show('callAccept',this.demo);self.show('callAcceptText',this.demo);
                 }else chatView.render(self);
@@ -249,14 +249,15 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             if(!chat)return;
             this.cancelCurrent();if(this.chatSession)this.chatSession.close();
             var self=this,generation=this.generation;
-            this.clearIncoming();this.demo=demo;this.history=[];this.peer=null;this.contactPage=0;this.state='chat';this.chatNotice='Connecting…';this.render();
+            this.clearIncoming();this.demo=demo;this.history=[];this.contacts={};this.peer=null;this.contactPage=0;this.state='chat';this.chatNotice='Connecting…';this.render();
             var receive=function(message){
                 if(self.generation!==generation||!self.view)return;
                 if(message.event==='connected')self.chatNotice='';
                 else if(message.event==='history'){
-                    self.history=Array.isArray(message.messages)?message.messages:[];if(self.chatNotice==='Sending…')self.chatNotice='';
+                    self.history=Array.isArray(message.messages)?message.messages:[];self.contacts=message.contacts||{};if(self.chatNotice==='Sending…')self.chatNotice='';
                     if(!self.peer&&self.history.length)self.peer=self.history[self.history.length-1].peer;
-                }else if(message.event==='error')self.chatNotice=String(message.message||'Message error').slice(0,84);
+                }else if(message.event==='resolved'){self.peer=message.peer;self.contacts[message.peer]=message.username;self.chatNotice='';}
+                else if(message.event==='error')self.chatNotice=String(message.message||'Message error').slice(0,84);
                 else if(message.event==='closed'){self.chatNotice='Disconnected';self.clearIncoming();if(self.state==='ringing')self.state='chat';}
                 else if(message.event==='call') {
                     if(message.state==='ringing')self.ring(message);
@@ -292,17 +293,22 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
         testBackgroundCall(){
             if(this.demo&&backgroundTest){backgroundTest.schedule();this.exit({noElementsOfSurprise:true});}
         }
-        peers(){var seen={};var peers=[];this.history.slice().reverse().forEach(function(item){if(!seen[item.peer]){seen[item.peer]=true;peers.push(item.peer);}});return peers;}
+        peers(){var seen={};var peers=[];this.history.slice().reverse().forEach(function(item){if(!seen[item.peer]){seen[item.peer]=true;peers.push(item.peer);}});Object.keys(this.contacts).forEach(function(peer){if(!seen[peer])peers.push(peer);});return peers;}
         selectPeer(i){var peer=this.peers()[this.contactPage*4+i];if(peer){this.peer=peer;this.render();}}
         pageContacts(direction){this.contactPage=Math.max(0,Math.min(Math.ceil(this.peers().length/4)-1,this.contactPage+direction));this.render();}
         beginKeyboard(mode){if(mode==='body'&&!this.peer)return;this.keyboardMode=mode;this.draft='';this.upper=false;this.state='keyboard';this.render();}
-        typeKey(key){if(this.draft.length<(this.keyboardMode==='peer'?80:2048)){this.draft+=this.upper?key.toUpperCase():key;this.render();}}
+        typeKey(key){if(this.draft.length<(this.keyboardMode==='peer'?80:2048)){this.draft+=this.upper?(key==='-'?'_':key.toUpperCase()):key;this.render();}}
         eraseKey(){this.draft=this.draft.slice(0,-1);this.render();}
         finishKeyboard(){
             var value=this.draft.trim();if(!value)return;
             if(this.keyboardMode==='peer'){
-                if(!/^(?:PNI:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)){this.chatNotice='Enter a Signal service ID (UUID)';this.state='chat';this.render();return;}
-                this.peer=value;this.chatNotice='';
+                if(/^(?:PNI:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)){
+                    this.peer=value.toLowerCase().replace(/^pni:/,'PNI:');this.chatNotice='';
+                }else if(/^[a-zA-Z_][a-zA-Z_0-9]*\.[0-9]{2,}$/.test(value)&&this.chatSession){
+                    this.chatNotice='Finding username…';this.chatSession.resolve(value);
+                }else{
+                    this.chatNotice='Enter a Signal username such as alex.01';
+                }
             }else if(this.chatSession){this.chatSession.send(this.peer,value);this.chatNotice='Sending…';}
             this.draft='';this.state='chat';this.render();
         }
