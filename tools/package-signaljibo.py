@@ -11,7 +11,7 @@ STORE = ROOT / 'signaljibo-store'
 MAX_ZIP, MAX_EXPANDED, MAX_ENTRIES = 32 * 1024 * 1024, 64 * 1024 * 1024, 1024
 
 
-def package(binary, output, provenance):
+def package(binary, output, provenance, media=None):
     manifest = json.loads((STORE / 'manifest.json').read_text())
     metadata = json.loads((SKILL / 'package.json').read_text())
     if metadata['version'] != manifest['version']:
@@ -23,6 +23,16 @@ def package(binary, output, provenance):
     entries = {path.name: path.read_bytes() for path in STORE.iterdir() if path.is_file()}
     entries.update({f'signaljibo/{file.relative_to(SKILL).as_posix()}': file.read_bytes()
                     for file in SKILL.rglob('*') if file.is_file() and 'bin' not in file.relative_to(SKILL).parts})
+    if media is not None:
+        media_data=media.read_bytes()
+        if len(media_data)<52 or media_data[:6]!=b'\x7fELF\x01\x01' or media_data[18:20]!=b'\x28\x00':
+            raise ValueError("expected an ARM32 media executable")
+        manifest["permissions"].extend(["camera","microphone","jibo-apis"])
+        entries["manifest.json"]=json.dumps(manifest,indent=2).encode()
+        entries["signaljibo/bin/signaljibo-media"]=media_data
+        for file in (ROOT/"media-native").rglob("*"):
+            if file.is_file() and "target" not in file.parts:
+                entries[f"signaljibo/media-source/{file.relative_to(ROOT/'media-native').as_posix()}"]=file.read_bytes()
     entries['signaljibo/bin/signaljibo-native'] = data
     entries['signaljibo/upstream.json'] = provenance.read_bytes()
     entries['signaljibo/licenses/AGPL-3.0.txt'] = (ROOT / 'native/LICENSE').read_bytes()
@@ -52,6 +62,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', type=Path, required=True)
     parser.add_argument('--provenance', type=Path, required=True)
+    parser.add_argument('--media', type=Path, help='Verified ARMv7 RingRTC media executable')
     parser.add_argument('--output', type=Path, default=ROOT / 'dist/SignalJibo-dev.zip')
     args = parser.parse_args()
-    package(args.native, args.output, args.provenance)
+    package(args.native, args.output, args.provenance, args.media)

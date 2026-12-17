@@ -5,6 +5,8 @@ on:
     paths:
       - '.github/workflows/ringrtc-armv7.yml'
       - 'tools/build-ringrtc-armv7-webrtc.sh'
+      - 'tools/build-ringrtc-armv7-media.py'
+      - 'media-native/**'
   workflow_dispatch:
     inputs:
       signal_tag:
@@ -40,7 +42,13 @@ jobs:
       - name: Install Linux WebRTC cross-build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential git curl wget python3 ninja-build libpulse-dev libglib2.0-dev pkg-config protobuf-compiler
+          sudo apt-get install -y build-essential git curl wget python3 ninja-build libpulse-dev libglib2.0-dev pkg-config protobuf-compiler clang libclang-dev cmake qemu-user libc6-armhf-cross libgcc-s1-armhf-cross
+          zig_url=$(jq -r '.url' helper/tools/zig-lock.json)
+          zig_hash=$(jq -r '.sha256' helper/tools/zig-lock.json)
+          curl -fL "$zig_url" -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "$zig_hash  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "SIGNALJIBO_ZIG=$RUNNER_TEMP/zig-x86_64-linux-0.15.2/zig" >> "$GITHUB_ENV"
           git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
           echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
           df -h .
@@ -57,3 +65,23 @@ jobs:
           path: |
             upstream-ringrtc/out/signaljibo-armv7/
             ${{ runner.temp }}/webrtc-elf.txt
+
+      - name: Build SignalJibo's native media adapter
+        run: python3 tools/build-ringrtc-armv7-media.py --ringrtc upstream-ringrtc --zig "$SIGNALJIBO_ZIG" --scratch "$RUNNER_TEMP/ringrtc-armv7"
+      - name: Audit the Jibo executable
+        run: |
+          media=upstream-ringrtc/target/armv7-unknown-linux-gnueabihf/release/signaljibo-media
+          readelf -h "$media"
+          readelf --version-info "$media" > "$RUNNER_TEMP/media-versions.txt"
+          python3 - "$RUNNER_TEMP/media-versions.txt" <<'PY2'
+          import re, sys
+          versions = [tuple(map(int, x.split("."))) for x in re.findall(r"GLIBC_(\d+\.\d+)",open(sys.argv[1]).read())]
+          if not versions or max(versions) > (2,17):
+              raise SystemExit(f"Media helper requires unsupported glibc: {max(versions,default=None)}")
+          PY2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-signaljibo-media-armv7
+          path: |
+            upstream-ringrtc/target/armv7-unknown-linux-gnueabihf/release/signaljibo-media
+            ${{ runner.temp }}/media-versions.txt

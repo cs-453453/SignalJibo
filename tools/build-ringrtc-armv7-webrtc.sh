@@ -15,6 +15,9 @@ cd "$ringrtc"
 command -v gclient >/dev/null
 bin/prepare-workspace unix
 cd src/webrtc/src
+python3 build/linux/sysroot_scripts/install-sysroot.py --arch=arm
+# Match the upstream ARM64 workaround for experimental compact relocations.
+sed -i '/^[^#].*--allow-experimental-crel/ s/^/#/' build/config/compiler/BUILD.gn
 # Keep Signal's desktop settings and select the Jibo CPU/float ABI explicitly.
 args='target_os="linux" target_cpu="arm" arm_version=7 arm_float_abi="hard" is_debug=false symbol_level=0 rtc_build_examples=false rtc_build_tools=false rtc_include_tests=false rtc_use_x11=false rtc_enable_sctp=false rtc_libvpx_build_vp9=true rtc_disable_trace_events=true rtc_opus_support_dred=true rtc_video_psnr=false rtc_enable_protobuf=false rtc_disable_metrics=true use_siso=true'
 gn gen out/signaljibo-armv7 --args="$args"

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import createScreen from '../signaljibo/lib/screen.js';
 
-function setup() {
+function setup(media) {
     const views = {
         ActionData: {CALLBACK: 'callback'}, GESTURE: {SWIPE_DOWN: 'down'}, TRANSITION: {IN: 'in', OUT: 'out'},
         createView(type, config) {
@@ -20,9 +20,9 @@ function setup() {
         const operation = {mode, event, cancelled: false}; accountEvents.push(operation);
         return () => {operation.cancelled = true;};
     }, (demo, event) => {
-        const session = {demo, event, messages: [], calls: [], resolutions: [], closed: false}; chats.push(session);
-        return {close() {session.closed = true;}, send(peer, body) {session.messages.push({peer, body});}, call(id,peer,action){session.calls.push({id,peer,action});}, resolve(username){session.resolutions.push(username);}};
-    });
+        const session = {demo, event, messages: [], calls: [], resolutions: [], signals: [], mediaSetups:0, closed: false}; chats.push(session);
+        return {close() {session.closed = true;}, send(peer, body) {session.messages.push({peer, body});}, call(id,peer,action){session.calls.push({id,peer,action});}, resolve(username){session.resolutions.push(username);},mediaSetup(){session.mediaSetups++;},signal(value){session.signals.push(value);}};
+    }, undefined, media);
     return {skill: new Skill(), checks, accountEvents, chats};
 }
 
@@ -148,4 +148,34 @@ test('username lookup displays a friendly contact and selects the resolved recip
     assert.equal(skill.view.getComponentById('chPeer').text,'alex.01');
     assert.match(skill.view.getComponentById('chContactLabel0').text,/alex.01/);
     skill.close();
+});
+
+test('a packaged media engine starts only when the incoming call is touched', () => {
+    let callback, started=0, stopped=0;
+    const commands=[];
+    const media={available:()=>true,start(setup,event){started++;callback=event;return {send:value=>commands.push(value),hangup(){},close(){stopped++;}};}};
+    const {skill, checks, chats}=setup(media);
+    skill.open(); checks[0].done('passed'); skill.startChat(false);
+    const chat=chats[0];
+    chat.event({event:'signaling',command:'receive',kind:'offer',peer:'alice',id:'42',opaque:'fixture'});
+    chat.event({event:'call',state:'ringing',peer:'alice',id:'42',video:true,expires:Date.now()+60000});
+    assert.equal(skill.state,'ringing');
+    assert.equal(started,0);
+    assert.equal(chat.mediaSetups,0);
+    skill.back();assert.equal(started,0);
+    skill.view.getComponentById('callAccept').action.data.callback();
+    assert.equal(skill.state,'video');
+    assert.equal(chat.mediaSetups,1);
+    chat.event({event:'mediaSetup',command:'setup',device:2,relays:[]});
+    assert.equal(started,1);
+    callback({event:'ready'});
+    assert.equal(commands[0].kind,'offer');
+    callback({event:'signal',id:'42',peer:'alice',kind:'answer',opaque:'answer'});
+    assert.equal(chat.signals[0].kind,'answer');
+    chat.event({event:'signalResult',command:'sent',id:'42',ok:true});
+    assert.equal(commands[1].command,'sent');
+    callback({event:'state',state:'connected'});
+    assert.equal(skill.view.getComponentById('videoStatus').text,'Video call');
+    skill.close();
+    assert.equal(stopped,1);
 });

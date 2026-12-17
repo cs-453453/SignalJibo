@@ -1,0 +1,15 @@
+[package]
+name = "signaljibo-media"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[features]
+default = []
+prebuilt = ["ringrtc/prebuilt_webrtc"]
+
+[dependencies]
+ringrtc = { path = "../src/rust", features = ["native"] }
+anyhow = "1"
+base64 = "0.23"
+serde_json = "1"

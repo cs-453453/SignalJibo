@@ -17,7 +17,7 @@ def replace_once(source, old, new):
     return source.replace(old, new, 1)
 
 
-def run_test(ringrtc, log):
+def run_test(ringrtc, log, adapter=False):
     direct = ringrtc / "src/rust/src/bin/direct.rs"
     audio = ringrtc / "src/rust/src/webrtc/audio_device_module.rs"
     original_direct = direct.read_text()
@@ -62,6 +62,17 @@ def run_test(ringrtc, log):
         if not frames:
             raise RuntimeError("No generated video frames reached the RingRTC callee")
         print(f"RingRTC native generated-video test passed: {len(frames)} received frames")
+        if adapter:
+            tools=Path(__file__).resolve().parent
+            subprocess.run(["python3",str(tools/"stage-ringrtc-media.py"),"--ringrtc",str(ringrtc)],check=True)
+            source=ringrtc/"signaljibo-media/src/main.rs"
+            source.write_text(replace_once(source.read_text(),
+                "ringrtc::bin::utils::audio::set_default_audio_devices(&mut factory)?;",
+                "// Disable physical device selection in the generated-video fixture."))
+            subprocess.run(["cargo","build","-p","signaljibo-media","--features","prebuilt"],
+                cwd=ringrtc,check=True,timeout=1800)
+            subprocess.run(["python3",str(tools/"test-media-adapter.py"),"--binary",
+                str(ringrtc/"target/debug/signaljibo-media")],check=True,timeout=90)
     finally:
         direct.write_text(original_direct)
         audio.write_text(original_audio)
@@ -71,5 +82,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ringrtc", type=Path, required=True)
     parser.add_argument("--log", type=Path, required=True)
+    parser.add_argument("--adapter",action="store_true")
     args = parser.parse_args()
-    run_test(args.ringrtc.resolve(), args.log.resolve())
+    run_test(args.ringrtc.resolve(), args.log.resolve(), args.adapter)

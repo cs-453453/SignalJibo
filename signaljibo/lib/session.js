@@ -8,13 +8,17 @@ var TEST_KEY = '__signaljiboBackgroundTest';
 
 function create(root, launch) {
     var listeners = [], child = null, connection = null, history = null, call = null, background = false;
-    var generation = 0, retryAt = 0;
+    var generation = 0, retryAt = 0, signals = [];
     function emit(value) {
         if (value.event === 'connected' || value.event === 'closed') connection = value;
         if (value.event === 'history') history = value;
+        if(value.event==='signaling'){
+            if(value.kind==='offer')signals=[value];
+            else if(signals.length&&signals[0].id===value.id&&signals[0].peer===value.peer&&signals.length<128)signals.push(value);
+        }
         if (value.event === 'call') {
             if (value.state === 'ringing') call = value;
-            else if (call && call.id === value.id && call.peer === value.peer) call = null;
+            else if (call && call.id === value.id && call.peer === value.peer) {call=null;signals=[];}
         }
         listeners.slice().forEach(function (listener) { listener(value); });
     }
@@ -24,7 +28,7 @@ function create(root, launch) {
         var ended = false;
         var started = launch(root, false, function (value) {
             if (current !== generation) return;
-            if (value.event === 'closed') { ended=true; child = null; call = null; retryAt=Date.now()+15000; }
+            if (value.event === 'closed') { ended=true; child = null; call = null; signals=[]; retryAt=Date.now()+15000; }
             emit(value);
         });
         if(!ended)child=started;
@@ -32,7 +36,7 @@ function create(root, launch) {
     function stop() {
         ++generation;
         if (child) child.close();
-        child = null; connection = null; history = null; call = null; retryAt=0;
+        child = null; connection = null; history = null; call = null; signals=[]; retryAt=0;
     }
     return {
         hasAccount: function () {
@@ -47,18 +51,20 @@ function create(root, launch) {
         ensure: ensure,
         stop: stop,
         incoming: function () {
-            if (call && Date.now() >= call.expires) call = null;
+            if (call && Date.now() >= call.expires) {call=null;signals=[];}
             return call;
         },
         attach: function (listener) {
             listeners.push(listener);
             if (connection) listener(connection);
             if (history) listener(history);
-            if (this.incoming()) listener(call);
+            if(this.incoming()){signals.forEach(listener);listener(call);}
             ensure();
             var closed = false;
             return {
                 send: function (peer, body) { if (child) child.send(peer, body); },
+                mediaSetup:function(){if(child)child.mediaSetup();},
+                signal:function(value){if(child)child.signal(value);},
                 resolve: function (username) { if (child) child.resolve(username); },
                 call: function (id, peer, action) { if (child) child.call(id, peer, action); },
                 close: function () {

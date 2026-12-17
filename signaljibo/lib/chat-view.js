@@ -2,7 +2,7 @@
 'use strict';
 // Native BEam text-chat view. A synthetic session is always labelled as such.
 var KEYS = ['1234567890','qwertyuiop','asdfghjkl-','zxcvbnm:.?'];
-var NAMES = ['chTitle','chNotice','chPeer','chDraft','chBack','chNew','chCompose','chOlder','chNewer','chPage','chBackLabel','chBackground','chBackgroundLabel','chTestCall','chTestCallLabel','chNewLabel','chComposeLabel','chOlderLabel','chNewerLabel'];
+var NAMES = ['chTitle','chNotice','chPeer','chDraft','chBack','chNew','chCompose','chOlder','chNewer','chPage','chBackLabel','chVideoCall','chVideoCallLabel','chBackground','chBackgroundLabel','chTestCall','chTestCallLabel','chNewLabel','chComposeLabel','chOlderLabel','chNewerLabel'];
 for(var i=0;i<4;i++){NAMES.push('chContact'+i,'chContactLabel'+i);}
 for(var i=0;i<5;i++){NAMES.push('chLine'+i);}
 var KEY_NAMES=['keyTitle','keyText','keyDone','keyCancel','keyErase','keySpace','keyShift','keyDoneLabel','keyCancelLabel','keyEraseLabel','keySpaceLabel','keyShiftLabel'];
@@ -24,6 +24,7 @@ module.exports={
         text('chDraft',' ',815,550,30,780,'#BBC6CA');text('chPage',' ',215,520,25,370,'#BBC6CA');
         touch('chOlder','‹',35,535,95,55,function(){self.pageContacts(-1);},'#25F2FB');
         touch('chNewer','›',295,535,95,55,function(){self.pageContacts(1);},'#25F2FB');
+        touch('chVideoCall','Video call',990,20,250,65,function(){self.beginMedia(false);},'#25F2FB');
         touch('chBackground','Test closed call',35,445,365,60,function(){self.testBackgroundCall();},'#25F2FB');
         touch('chTestCall','Test call',35,620,270,70,function(){self.testCall();},'#25F2FB');
         touch('chNew','New chat',35,620,270,70,function(){self.beginKeyboard('peer');},'#25F2FB');
@@ -51,6 +52,7 @@ module.exports={
         set('chTitle',self.demo?'Test messages':'Signal messages');
         set('chNotice',self.chatNotice||(self.demo?'Synthetic account • no live messages':'Encrypted direct messages'));
         var peers=self.peers(), start=self.contactPage*4;
+        self.show('chVideoCall',!self.demo&&self.mediaAvailable&&!!self.peer);self.show('chVideoCallLabel',!self.demo&&self.mediaAvailable&&!!self.peer);
         self.show('chBackground',self.demo&&self.canTestBackground);self.show('chBackgroundLabel',self.demo&&self.canTestBackground);
         self.show('chTestCall',self.demo);self.show('chTestCallLabel',self.demo);
         self.show('chNew',!self.demo);self.show('chNewLabel',!self.demo);

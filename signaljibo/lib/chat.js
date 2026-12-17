@@ -13,7 +13,7 @@ module.exports = function (root, demo, receive) {
     try {
         var spec = launch(root, demo ? 'chatDemo' : 'chat', path.resolve(directory));
         child = spawn(spec.command, spec.args, {env: {PATH: '/usr/bin:/bin', LANG:'C'}, stdio: ['pipe', 'pipe', 'pipe']});
-    } catch (_) { fail('Could not start messages'); return {close:stop,send:function(){},call:function(){},resolve:function(){}}; }
+    } catch (_) { fail('Could not start messages'); return {close:stop,send:function(){},call:function(){},resolve:function(){},mediaSetup:function(){},signal:function(){}}; }
     child.stdout.on('data', function (data) {
         if (closed) return;
         buffer += decoder.write(data);
@@ -23,7 +23,7 @@ module.exports = function (root, demo, receive) {
             if (line.length>1024*1024) {fail('Message data too large');return;}
             try {
                 var value=JSON.parse(line);
-                if (!value || ['connected','history','error','closed','call','resolved'].indexOf(value.event)<0) throw Error('invalid response');
+                if (!value || ['connected','history','error','closed','call','resolved','signaling','mediaSetup','signalResult'].indexOf(value.event)<0) throw Error('invalid response');
                 receive(value);
             } catch (_) { fail('Invalid message response');return; }
         }
@@ -36,7 +36,9 @@ module.exports = function (root, demo, receive) {
     return {close:stop,send:function (peer,body) {
         if (closed || !child.stdin.writable) {receive({event:'error',message:'Messages disconnected'});return;}
         child.stdin.write(JSON.stringify({command:'send',peer:peer,body:body})+'\n');
-    }, resolve:function (username) {
+    }, mediaSetup:function(){if(!closed)child.stdin.write('{"command":"mediaSetup"}\n');},
+    signal:function(value){if(!closed)child.stdin.write(JSON.stringify(Object.assign({},value,{command:'signal'}))+'\n');},
+    resolve:function (username) {
         if (!closed && child.stdin.writable) child.stdin.write(JSON.stringify({command:'resolve',username:username})+'\n');
     }, call:function (id,peer,action) {
         if (!closed && child.stdin.writable) child.stdin.write(JSON.stringify({command:'call',id:id,peer:peer,action:action})+'\n');

@@ -51,6 +51,8 @@ struct ChatState {
     seen: Vec<String>,
     #[serde(skip)]
     call_notice: Option<Value>,
+    #[serde(skip)]
+    call_signal: Option<Value>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct History {
@@ -188,6 +190,7 @@ async fn load(store: &AccountState, value: &Value) -> Result<ChatState, &'static
         contacts: BTreeMap::new(),
         seen: Vec::new(),
         call_notice: None,
+        call_signal: None,
     };
     store.save_chat(&state)?;
     Ok(state)
@@ -406,7 +409,9 @@ async fn receive(
         .content
         .as_deref()
         .ok_or("Missing message ciphertext")?;
-    let (peer, plaintext) = if envelope.r#type() == proto::envelope::Type::UnidentifiedSender {
+    let (peer, remote_device, plaintext) = if envelope.r#type()
+        == proto::envelope::Type::UnidentifiedSender
+    {
         // Validate the sender certificate against all exact production trust roots pinned by Desktop.
         let roots: Vec<String> = serde_json::from_str(include_str!("../trust-roots.json"))
             .map_err(|_| "Invalid trust roots")?;
@@ -437,7 +442,7 @@ async fn receive(
         )
         .await
         .map_err(|_| "Could not decrypt sealed sender message")?;
-        (result.sender_uuid, result.message)
+        (result.sender_uuid, result.device_id, result.message)
     } else {
         let peer = service_id(
             envelope.source_service_id_binary.as_deref(),
@@ -475,8 +480,34 @@ async fn receive(
         )
         .await
         .map_err(|_| "Could not decrypt incoming message")?;
-        (peer, plain)
+        (peer, device, plain)
     };
+    // Forward authenticated one-to-one call signaling to the optional native media engine.
+    if let Some(mut signal) = media_signal(
+        &plaintext,
+        &peer,
+        account.device,
+        remote_device,
+        envelope.server_timestamp.or(envelope.client_timestamp),
+        now()?,
+    ) {
+        let address = ProtocolAddress::new(peer.clone(), remote_device);
+        let remote = protocol
+            .identities
+            .get_identity(&address)
+            .await
+            .map_err(|_| "Could not load caller identity")?;
+        let local = protocol
+            .identities
+            .get_identity_key_pair()
+            .await
+            .map_err(|_| "Could not load own identity")?;
+        if let Some(remote) = remote {
+            signal["remoteIdentity"] = json!(STANDARD.encode(remote.serialize()));
+            signal["localIdentity"] = json!(STANDARD.encode(local.identity_key().serialize()));
+            state.call_signal = Some(signal);
+        }
+    }
     // Unsupported but authenticated content still advances the ratchet. Do not expose its body.
     if let Some(notice) = call_notice(
         &plaintext,
@@ -545,6 +576,171 @@ fn call_notice(
         .and_then(|hangup| hangup.id)
         .or_else(|| message.busy.and_then(|busy| busy.id))?;
     Some(json!({"event":"call","id":id.to_string(),"peer":peer,"state":"ended"}))
+}
+
+fn media_signal(
+    plain: &[u8],
+    peer: &str,
+    local: DeviceId,
+    remote: DeviceId,
+    timestamp: Option<u64>,
+    now: u64,
+) -> Option<Value> {
+    let content = proto::Content::decode(crate::messages::unpad(plain).ok()?).ok()?;
+    let proto::content::Content::CallMessage(message) = content.content? else {
+        return None;
+    };
+    if message
+        .destination_device_id
+        .is_some_and(|id| id != u32::from(local))
+    {
+        return None;
+    }
+    let mut event = json!({"event":"signaling","command":"receive","peer":peer,"senderDevice":u32::from(remote),"age":now.saturating_sub(timestamp.unwrap_or(now))/1000});
+    let id = if let Some(offer) = message.offer {
+        if event["age"].as_u64().unwrap_or_default() > 60 {
+            return None;
+        }
+        event["kind"] = json!("offer");
+        event["video"] = json!(offer.r#type() == proto::call_message::offer::Type::OfferVideoCall);
+        event["opaque"] = json!(STANDARD.encode(offer.opaque?));
+        offer.id?
+    } else if let Some(answer) = message.answer {
+        event["kind"] = json!("answer");
+        event["opaque"] = json!(STANDARD.encode(answer.opaque?));
+        answer.id?
+    } else if !message.ice_update.is_empty() {
+        let id = message.ice_update.first()?.id?;
+        let mut candidates = Vec::new();
+        for ice in message.ice_update {
+            if ice.id != Some(id) {
+                return None;
+            }
+            candidates.push(STANDARD.encode(ice.opaque?));
+        }
+        event["kind"] = json!("ice");
+        event["candidates"] = json!(candidates);
+        id
+    } else if let Some(hangup) = message.hangup {
+        event["kind"] = json!("hangup");
+        event["hangupType"] = json!(hangup.r#type.unwrap_or_default());
+        event["hangupDevice"] = json!(hangup.device_id);
+        hangup.id?
+    } else if let Some(busy) = message.busy {
+        event["kind"] = json!("busy");
+        busy.id?
+    } else {
+        return None;
+    };
+    if id == 0 {
+        return None;
+    }
+    event["id"] = json!(id.to_string());
+    Some(event)
+}
+
+fn media_message(value: &Value) -> Result<proto::CallMessage, &'static str> {
+    let id = value["id"]
+        .as_str()
+        .and_then(|id| id.parse::<u64>().ok())
+        .filter(|id| *id != 0)
+        .ok_or("Invalid call ID")?;
+    let mut message = proto::CallMessage {
+        destination_device_id: value["destinationDevice"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok()),
+        ..Default::default()
+    };
+    let opaque = || bytes(&value["opaque"]);
+    match value["kind"].as_str() {
+        Some("offer") => {
+            message.offer = Some(proto::call_message::Offer {
+                id: Some(id),
+                r#type: Some(if value["video"].as_bool().unwrap_or(false) {
+                    1
+                } else {
+                    0
+                }),
+                opaque: Some(opaque()?),
+            })
+        }
+        Some("answer") => {
+            message.answer = Some(proto::call_message::Answer {
+                id: Some(id),
+                opaque: Some(opaque()?),
+            })
+        }
+        Some("ice") => {
+            for candidate in value["candidates"]
+                .as_array()
+                .ok_or("Missing ICE candidates")?
+            {
+                message.ice_update.push(proto::call_message::IceUpdate {
+                    id: Some(id),
+                    opaque: Some(bytes(candidate)?),
+                });
+            }
+            if message.ice_update.is_empty() {
+                return Err("Missing ICE candidates");
+            }
+        }
+        Some("hangup") => {
+            message.hangup = Some(proto::call_message::Hangup {
+                id: Some(id),
+                r#type: value["hangupType"]
+                    .as_i64()
+                    .and_then(|kind| i32::try_from(kind).ok()),
+                device_id: value["hangupDevice"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok()),
+            })
+        }
+        Some("busy") => message.busy = Some(proto::call_message::Busy { id: Some(id) }),
+        _ => return Err("Unsupported media signal"),
+    }
+    Ok(message)
+}
+
+async fn media_setup(socket: &ChatConnection, device: DeviceId) -> Result<Value, &'static str> {
+    let request = libsignal_net::chat::Request {
+        method: http::Method::GET,
+        path: http::uri::PathAndQuery::from_static("/v2/calling/relays"),
+        headers: http::HeaderMap::new(),
+        body: None,
+    };
+    let response = socket
+        .send(request, std::time::Duration::from_secs(15))
+        .await
+        .map_err(|_| "Could not get calling relays")?;
+    if !response.status.is_success() {
+        return Err("Signal rejected calling relay request");
+    }
+    let response: Value =
+        serde_json::from_slice(response.body.as_deref().ok_or("Missing calling relays")?)
+            .map_err(|_| "Invalid calling relays")?;
+    let mut relays = Vec::new();
+    for relay in response["relays"]
+        .as_array()
+        .ok_or("Missing calling relays")?
+    {
+        for (hostname, urls) in [
+            (
+                relay["hostname"].as_str().unwrap_or(""),
+                &relay["urlsWithIps"],
+            ),
+            ("", &relay["urls"]),
+        ] {
+            if let Some(urls) = urls.as_array().filter(|urls| !urls.is_empty()) {
+                relays.push(json!({"hostname":hostname,"urls":urls,"username":relay["username"],"password":relay["password"]}));
+            }
+        }
+    }
+    if relays.is_empty() {
+        return Err("No Signal calling relays available");
+    }
+    Ok(
+        json!({"event":"mediaSetup","command":"setup","device":u32::from(device),"hideIp":true,"relays":relays}),
+    )
 }
 
 fn call_content(call: proto::CallMessage) -> Vec<u8> {
@@ -781,7 +977,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
     let (tx, mut command) = mpsc::channel::<Value>(16);
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            if line.len() > 8192 {
+            if line.len() > 262144 {
                 continue;
             }
             if let Ok(value) = serde_json::from_str(&line) {
@@ -802,7 +998,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                 Some(ServerEvent::IncomingMessage{envelope,server_delivery_timestamp,send_ack,..}) => {
                     let mut candidate=state.clone();
                     match receive(&mut candidate,&account,&envelope,server_delivery_timestamp).await.and_then(|_|store.save_chat(&candidate)) {
-                        Ok(()) => { state=candidate; let _=send_ack(http::StatusCode::OK); if let Some(notice)=state.call_notice.take(){emit(notice);} history(&state); }
+                        Ok(()) => { state=candidate; let _=send_ack(http::StatusCode::OK); if let Some(signal)=state.call_signal.take(){emit(signal);} if let Some(notice)=state.call_notice.take(){emit(notice);} history(&state); }
                         Err(message) => { let _=send_ack(http::StatusCode::SERVICE_UNAVAILABLE); emit(json!({"event":"error","message":message})); break; }
                     }
                 },
@@ -828,6 +1024,19 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                             Err(message)=>emit(json!({"event":"error","message":message}))
                         }
                     }
+                },
+                Some(request) if request["command"]=="mediaSetup" => {
+                    match media_setup(&socket,account.device).await{
+                        Ok(value)=>emit(value),
+                        Err(message)=>emit(json!({"event":"error","message":message})),
+                    }
+                },
+                Some(request) if request["command"]=="signal" => {
+                    let result=if let Some(peer)=request["peer"].as_str(){
+                        match media_message(&request){Ok(message)=>send_payload(&api,store,&mut state,&account,peer,None,call_content(message),now()?).await,Err(error)=>Err(error)}
+                    }else{Err("Missing call recipient")};
+                    emit(json!({"event":"signalResult","command":"sent","id":request["id"],"ok":result.is_ok()}));
+                    if let Err(message)=result{emit(json!({"event":"error","message":message}));}
                 },
                 Some(request) if request["command"]=="call" => {
                     if request["action"] == "decline" {
@@ -1039,6 +1248,7 @@ impl Demo {
             contacts: BTreeMap::new(),
             seen: Vec::new(),
             call_notice: None,
+            call_signal: None,
         };
         save_message(
             &mut state,
@@ -1098,6 +1308,7 @@ impl Demo {
             contacts: BTreeMap::new(),
             seen: Vec::new(),
             call_notice: None,
+            call_signal: None,
         };
         receive(
             &mut recipient,
@@ -1200,6 +1411,8 @@ pub async fn demo() -> Result<(), &'static str> {
 }
 #[cfg(test)]
 mod tests {
+    use super::STANDARD;
+    use base64::Engine as _;
     #[tokio::test]
     async fn authenticated_grpc_message_reaches_synthetic_recipient() {
         use super::*;
@@ -1224,6 +1437,7 @@ mod tests {
             contacts: BTreeMap::new(),
             seen: Vec::new(),
             call_notice: None,
+            call_signal: None,
         };
         let peer = demo.peer.aci.service_id_string();
         let respond = async {
@@ -1296,6 +1510,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ringrtc_signal_preserves_call_id_device_and_opaque_data() {
+        use super::*;
+        let value = json!({"kind":"offer","id":"18446744073709551614","video":true,
+            "destinationDevice":2,"opaque":STANDARD.encode([7,2,3,4])});
+        let content = call_content(media_message(&value).unwrap());
+        let local = DeviceId::new(2).unwrap();
+        let source = DeviceId::new(3).unwrap();
+        let decoded = media_signal(&content, "peer", local, source, Some(1000), 1000).unwrap();
+        assert_eq!(decoded["id"], value["id"]);
+        assert_eq!(decoded["opaque"], value["opaque"]);
+        assert_eq!(decoded["senderDevice"], 3);
+        assert_eq!(decoded["video"], true);
+        assert!(media_signal(&content, "peer", source, source, Some(1000), 1000).is_none());
+    }
+
+    #[tokio::test]
     async fn refreshed_prekeys_keep_prior_messages_decryptable() {
         let mut demo = super::Demo::new().await.unwrap();
         let before_ec = demo.remote.prekeys.0.keys().copied().collect::<Vec<_>>();
@@ -1312,6 +1542,22 @@ mod tests {
         assert_eq!(notice["state"], "ringing");
         assert_eq!(notice["id"], "42");
         assert_eq!(notice["video"], true);
+        let signal = demo.state.call_signal.take().unwrap();
+        assert_eq!(signal["kind"], "offer");
+        assert_eq!(
+            STANDARD
+                .decode(signal["remoteIdentity"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            33
+        );
+        assert_eq!(
+            STANDARD
+                .decode(signal["localIdentity"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            33
+        );
     }
     #[tokio::test]
     async fn synthetic_registration_message_exchange_and_state_restore() {

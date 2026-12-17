@@ -156,7 +156,7 @@ jobs:
       fail-fast: false
       matrix:
         release: ${{ fromJSON(needs.discover.outputs.releases) }}
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -179,9 +179,11 @@ jobs:
           persist-credentials: false
       - name: Test native WebRTC with generated video and disabled audio devices
         run: |
-          brew list --versions coreutils || brew install coreutils
-          brew list --versions protobuf || brew install protobuf
-          python3 tools/check-ringrtc-video.py --ringrtc upstream-ringrtc --log "$RUNNER_TEMP/ringrtc-video.log"
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libpulse-dev libasound2-dev pulseaudio
+          pulseaudio --check || pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=signaljibo-test >/dev/null
+          python3 tools/check-ringrtc-video.py --ringrtc upstream-ringrtc --log "$RUNNER_TEMP/ringrtc-video.log" --adapter
       - uses: actions/upload-artifact@v4
         if: always()
         with:

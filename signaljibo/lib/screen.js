@@ -22,10 +22,11 @@ var messages = {
     linkFailed: ['Could not link Signal', 'Please try again']
 };
 var QR_STATES = ['qr', 'linkWaiting'];
+var MEDIA_COMPONENTS=['videoStatus','videoPeer','videoHangup','videoHangupText'];
 var CALL_COMPONENTS = ['callTitle','callPeer','callHint','callAccept','callAcceptText','callDecline','callDeclineText'];
 function ownIcon(name) { return path.join(__dirname, '..', 'resources', 'icons', name + '.png'); }
 
-module.exports = function createScreen(jibo, BeSkill, check, account, chat, backgroundTest) {
+module.exports = function createScreen(jibo, BeSkill, check, account, chat, backgroundTest, media) {
     return class SignalJiboScreen extends BeSkill {
         constructor() {
             super(...arguments);
@@ -39,6 +40,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             this.qrTexture = null;
             this.history = []; this.contacts={}; this.peer = null; this.contactPage = 0; this.chatNotice = ''; this.chatSession = null; this.draft = ''; this.demo = false; this.upper = false; this.canTestBackground=!!backgroundTest;
             this.incoming = null; this.callTimer = null;
+            this.mediaAvailable=!!(media&&media.available());this.mediaSession=null;this.mediaReady=false;this.pendingSignals=[];this.mediaPending=null;this.mediaStatus='';this.videoCanvas=null;this.videoTexture=null;this.videoSprite=null;
             this.ringTone = new CallTone(jibo,{warn:function(){}},{src:'jibo-anim-db-animations://audio/device/ds_double_pulse_01.m4a',volume:0.7});
         }
         active() {
@@ -84,7 +86,11 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                     button('callAccept', 'core://resources/actionIcons/ok.png', 332, 435, [0x23BD78,0x126C49], function () { self.respondCall('accept'); }),
                     label('callAcceptText','Answer',404,615,36,280,'#FFFFFF'),
                     button('callDecline', 'core://resources/actionIcons/cancel.png', 800, 435, [0xF2474B,0xA3202E], function () { self.respondCall('decline'); }),
-                    label('callDeclineText','Decline',872,615,36,280,'#FFFFFF')]};
+                    label('callDeclineText','Decline',872,615,36,280,'#FFFFFF'),
+                    label('videoStatus','Connecting…',640,70,46,1000,'#FFFFFF'),
+                    label('videoPeer',' ',640,120,30,1000,'#BBC6CA'),
+                    button('videoHangup','core://resources/actionIcons/cancel.png',1070,500,[0xF2474B,0xA3202E],function(){self.hangupVideo();}),
+                    label('videoHangupText','Hang up',1142,678,32,260,'#FFFFFF')]};
             config.componentConfigs=config.componentConfigs.concat(chatView.components(views,self,label,button,ownIcon));
             return config;
         }
@@ -93,7 +99,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             var views = jibo.face.views, self = this;
             this.view = views.createView('View', this.config(views));
             this.view.viewStateStacked = true;
-            this.view.addAction(views.ActionData.CALLBACK, {callback: function () { self.exit({noElementsOfSurprise: true}); }}, true, false, views.GESTURE.SWIPE_DOWN);
+            this.view.addAction(views.ActionData.CALLBACK, {callback: function () { if(self.state==='video')self.hangupVideo();else self.exit({noElementsOfSurprise: true}); }}, true, false, views.GESTURE.SWIPE_DOWN);
             views.changeView({addView: this.view, transitionOpen: views.TRANSITION.IN, transitionClose: views.TRANSITION.OUT},
                 function () { self.runCheck(); }, function () { self.exit({noElementsOfSurprise: true}); });
         }
@@ -107,17 +113,23 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             var self = this;
             var isChat=this.state==='chat'||this.state==='keyboard';
             var isCall=this.state==='ringing';
+            var isMedia=this.state==='video';
+            MEDIA_COMPONENTS.forEach(function(id){self.show(id,isMedia);});
+            if(!isMedia)self.clearVideo();
             CALL_COMPONENTS.forEach(function(id){self.show(id,isCall);});
             chatView.names.forEach(function(id){self.show(id,self.state==='chat');});
             chatView.keys.forEach(function(id){self.show(id,self.state==='keyboard');});
-            if(isChat||isCall){
+            if(isChat||isCall||isMedia){
                 ['title','status','detail','back','backText','retry','retryText','link','linkText','testChat','testChatLabel','qrTitle','qrStep1','qrStep2','qrStep3','qrHint','qrCancel','qrCancelText'].forEach(function(id){self.show(id,false);});
                 self.clearQr();
                 if(isCall){
                     this.view.getComponentById('callTitle').text = this.demo ? 'Test incoming call' : (this.incoming.video?'Incoming video call':'Incoming audio call');
                     this.view.getComponentById('callPeer').text = this.demo ? 'Test contact' : String(this.contacts[this.incoming.peer]||this.incoming.peer).slice(0,36);
-                    this.view.getComponentById('callHint').text = this.demo ? 'Synthetic call • tap to respond' : 'Video engine is still in development';
-                    self.show('callAccept',this.demo);self.show('callAcceptText',this.demo);
+                    this.view.getComponentById('callHint').text = this.demo ? 'Synthetic call • tap to respond' : this.mediaAvailable ? 'Tap a button to respond' : 'Video engine is still in development';
+                    self.show('callAccept',this.demo||(this.mediaAvailable&&this.pendingSignals.length>0));self.show('callAcceptText',this.demo||(this.mediaAvailable&&this.pendingSignals.length>0));
+                }else if(isMedia){
+                    this.view.getComponentById('videoStatus').text=this.mediaStatus||'Connecting…';
+                    this.view.getComponentById('videoPeer').text=String(this.contacts[this.peer]||this.peer||'').slice(0,36);
                 }else chatView.render(self);
                 return;
             }
@@ -180,7 +192,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             this.runCheck(['passed', 'connected', 'networkFailed'].indexOf(this.state) >= 0 ? 'network' : 'native');
         }
         back() {
-            if(this.state==='ringing')return;
+            if(this.state==='ringing'||this.state==='video')return;
             if(this.state==='keyboard'){this.state='chat';this.render();return;}
             if(this.state==='chat'){this.cancelCurrent();if(this.chatSession)this.chatSession.close();this.chatSession=null;this.state=this.demo?'passed':'linked';this.render();return;}
             if (QR_STATES.indexOf(this.state) >= 0 || this.state === 'linkNotice' || this.state === 'linkFailed') {
@@ -249,7 +261,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             if(!chat)return;
             this.cancelCurrent();if(this.chatSession)this.chatSession.close();
             var self=this,generation=this.generation;
-            this.clearIncoming();this.demo=demo;this.history=[];this.contacts={};this.peer=null;this.contactPage=0;this.state='chat';this.chatNotice='Connecting…';this.render();
+            this.clearIncoming();this.stopMedia();this.pendingSignals=[];this.demo=demo;this.history=[];this.contacts={};this.peer=null;this.contactPage=0;this.state='chat';this.chatNotice='Connecting…';this.render();
             var receive=function(message){
                 if(self.generation!==generation||!self.view)return;
                 if(message.event==='connected')self.chatNotice='';
@@ -257,8 +269,14 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                     self.history=Array.isArray(message.messages)?message.messages:[];self.contacts=message.contacts||{};if(self.chatNotice==='Sending…')self.chatNotice='';
                     if(!self.peer&&self.history.length)self.peer=self.history[self.history.length-1].peer;
                 }else if(message.event==='resolved'){self.peer=message.peer;self.contacts[message.peer]=message.username;self.chatNotice='';}
-                else if(message.event==='error')self.chatNotice=String(message.message||'Message error').slice(0,84);
-                else if(message.event==='closed'){self.chatNotice='Disconnected';self.clearIncoming();if(self.state==='ringing')self.state='chat';}
+                else if(message.event==='error'){self.chatNotice=String(message.message||'Message error').slice(0,84);if(self.state==='video'&&!self.mediaSession)self.endMedia(self.chatNotice);}
+                else if(message.event==='closed'){self.chatNotice='Disconnected';self.clearIncoming();if(self.state==='video')self.endMedia('Signal disconnected');else if(self.state==='ringing')self.state='chat';}
+                else if(message.event==='signaling'){
+                    if(self.mediaSession&&self.mediaReady)self.mediaSession.send(message);
+                    else if(message.kind==='offer')self.pendingSignals=[message];
+                    else if(self.pendingSignals.length&&self.pendingSignals[0].id===message.id&&self.pendingSignals[0].peer===message.peer&&self.pendingSignals.length<128)self.pendingSignals.push(message);
+                }else if(message.event==='mediaSetup'&&self.mediaPending){self.launchMedia(message);}
+                else if(message.event==='signalResult'&&self.mediaSession){self.mediaSession.send(message);}
                 else if(message.event==='call') {
                     if(message.state==='ringing')self.ring(message);
                     else if(self.incoming&&self.incoming.id===message.id&&self.incoming.peer===message.peer){
@@ -283,9 +301,73 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
         }
         respondCall(action){
             if(this.state!=='ringing'||!this.incoming||!this.chatSession)return;
-            if(action==='accept'&&!this.demo)return;
+            if(action==='accept'&&!this.demo){
+                if(this.mediaAvailable)this.beginMedia(true);
+                return;
+            }
             this.ringTone.stop();
             this.chatSession.call(this.incoming.id,this.incoming.peer,action);
+        }
+        beginMedia(incoming){
+            if(!this.mediaAvailable||!this.chatSession||this.demo||(!incoming&&!this.peer))return;
+            if(jibo.privacyController&&jibo.privacyController.enabled){this.chatNotice='Turn off privacy mode for video';this.state='chat';this.clearIncoming();this.render();return;}
+            if(incoming&&(!this.incoming||!this.pendingSignals.length))return;
+            if(incoming)this.peer=this.incoming.peer;
+            this.mediaPending={incoming:incoming,peer:this.peer};
+            this.clearIncoming();this.mediaReady=false;this.mediaStatus='Connecting…';this.state='video';
+            this.chatSession.mediaSetup();this.render();
+        }
+        launchMedia(setup){
+            var self=this,pending=this.mediaPending;
+            if(!pending)return;
+            try{
+                this.mediaSession=media.start(setup,function(event){
+                    if(event.event==='signal'){if(self.chatSession)self.chatSession.signal(event);return;}
+                    if(self.state!=='video')return;
+                    if(event.event==='ready'){
+                        self.mediaReady=true;
+                        if(pending.incoming){
+                            self.pendingSignals.forEach(function(signal){self.mediaSession.send(signal);});
+                            self.pendingSignals=[];
+                        }else self.mediaSession.send({command:'start',peer:pending.peer});
+                    }else if(event.event==='state'){
+                        if(event.state==='ended'){self.endMedia('Call ended');return;}
+                        self.mediaStatus=event.state==='connected'?'Video call':event.state==='ringing'?'Ringing…':'Connecting…';
+                    }else if(event.event==='frame'){self.drawVideo(event);}
+                    else if(event.event==='error'){self.endMedia(event.message||'Video call failed');return;}
+                    self.render();
+                });
+                this.mediaPending=null;
+            }catch(error){this.endMedia(String(error.message||'Video unavailable'));}
+        }
+        drawVideo(frame){
+            if(!this.view||!this.view.stage||!global.PIXI||typeof document==='undefined')return;
+            if(!this.videoCanvas){
+                this.videoCanvas=document.createElement('canvas');this.videoCanvas.width=320;this.videoCanvas.height=240;
+                this.videoTexture=global.PIXI.Texture.fromCanvas(this.videoCanvas);
+                this.videoSprite=new global.PIXI.Sprite(this.videoTexture);
+                this.videoSprite.position.set(240,150);this.videoSprite.width=800;this.videoSprite.height=600;
+                this.view.stage.addChildAt(this.videoSprite,0);
+            }
+            if(media.draw(this.videoCanvas,frame))this.videoTexture.update();
+        }
+        clearVideo(){
+            if(this.videoSprite){if(this.videoSprite.parent)this.videoSprite.parent.removeChild(this.videoSprite);this.videoSprite.destroy();this.videoTexture.destroy(true);}
+            this.videoCanvas=null;this.videoTexture=null;this.videoSprite=null;
+        }
+        stopMedia(){
+            if(this.mediaSession)this.mediaSession.close();
+            this.mediaSession=null;this.mediaReady=false;this.mediaPending=null;this.clearVideo();
+        }
+        endMedia(message){
+            var session=this.mediaSession;
+            this.mediaSession=null;this.mediaReady=false;this.mediaPending=null;
+            if(session)setTimeout(function(){session.close();},300);
+            this.clearVideo();this.chatNotice=message;this.state='chat';this.render();
+        }
+        hangupVideo(){
+            if(this.mediaSession){this.mediaSession.hangup();this.mediaStatus='Hanging up…';this.render();}
+            else this.endMedia('Call canceled');
         }
         testCall(){
             if(this.demo&&this.chatSession)this.chatSession.call('','','test');
@@ -316,6 +398,8 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             done = done || function () {};
             this.cancelCurrent();
             this.clearIncoming();
+            if(this.mediaSession)this.mediaSession.hangup();
+            this.stopMedia();
             if(this.chatSession)this.chatSession.close();this.chatSession=null;
             if (!this.view) { done(); return; }
             var views = jibo.face.views, self = this;
