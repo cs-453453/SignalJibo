@@ -6,7 +6,7 @@ Standalone Signal client for Jibo, built from the release-pinned Signal Desktop 
 
 Install the preview ZIP through BEacon, approve the Run programs and Background permissions, and open SignalJibo in Jibo's menu. Choose **Test chat** to send a synthetic encrypted message. **Test call** shows the touch-only incoming call screen. **Test closed call** closes the skill and verifies that the background connection can reopen it.
 
-The **Link phone** button generates a real Signal linking QR. Live linking, username lookup, and messaging still require a linked-account integration test. Live video answering requires the ARMv7 RingRTC media engine. Synthetic call tests do not use the camera or microphone.
+The **Link phone** button generates a real Signal linking QR. Linked accounts open Note to Self automatically when that is their only conversation. Live linking, username lookup, and messaging still require a linked-account integration test. Live video answering requires the ARMv7 RingRTC media engine. Synthetic call tests do not use the camera or microphone.
 
 The hourly GitHub Actions workflow tracks published Signal Desktop releases, tests the matching libsignal and RingRTC versions, and prepares a Jibo development ZIP. See the [SignalJibo port and upstream build status](docs/SIGNALJIBO.md).
 

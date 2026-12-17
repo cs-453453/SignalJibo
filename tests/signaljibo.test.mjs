@@ -104,6 +104,21 @@ test('already linked account opens conversation view after native check', () => 
     assert.equal(chats[0].demo,false);
 });
 
+test('Note to self is selected automatically in a newly linked account', () => {
+    const {skill, checks, accountEvents, chats} = setup();
+    skill.open(); checks[0].done('passed');
+    accountEvents[0].event({event:'state',state:'linked'});
+    const chat = chats[0];
+    const self = '01010101-0101-0101-0101-010101010101';
+    chat.event({event:'history',messages:[],contacts:{[self]:'Note to self'}});
+    assert.equal(skill.peer,self);
+    assert.equal(skill.view.getComponentById('chPeer').text,'Note to self');
+    skill.view.getComponentById('chCompose').action.data.callback();
+    skill.typeKey('h'); skill.typeKey('i'); skill.finishKeyboard();
+    assert.deepEqual(chat.messages,[{peer:self,body:'hi'}]);
+    skill.close();
+});
+
 test('incoming accept screen responds only to its touch buttons', () => {
     const {skill, checks, chats} = setup();
     skill.open(); checks[0].done('passed'); skill.startChat(true);
