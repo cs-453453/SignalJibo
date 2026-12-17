@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+'use strict';
+var spawn = require('child_process').spawn;
+var path = require('path');
+var StringDecoder = require('string_decoder').StringDecoder;
+var launch = require('./native-check').launch;
+
+module.exports = function (root, demo, receive) {
+    var directory = process.env.SIGNALJIBO_DATA_DIR || '/opt/jibo/Knowledge/signaljibo/account';
+    var child, closed = false, buffer = '', decoder = new StringDecoder('utf8');
+    function stop() { if (!closed) { closed = true; buffer = ''; if (child) child.kill(); } }
+    function fail(message){receive({event:'error',message:message});stop();receive({event:'closed'});}
+    try {
+        var spec = launch(root, demo ? 'chatDemo' : 'chat', path.resolve(directory));
+        child = spawn(spec.command, spec.args, {env: {PATH: '/usr/bin:/bin', LANG:'C'}, stdio: ['pipe', 'pipe', 'pipe']});
+    } catch (_) { fail('Could not start messages'); return {close:stop,send:function(){},call:function(){}}; }
+    child.stdout.on('data', function (data) {
+        if (closed) return;
+        buffer += decoder.write(data);
+        var end;
+        while ((end=buffer.indexOf('\n')) !== -1) {
+            var line=buffer.slice(0,end); buffer=buffer.slice(end+1);
+            if (line.length>1024*1024) {fail('Message data too large');return;}
+            try {
+                var value=JSON.parse(line);
+                if (!value || ['connected','history','error','closed','call'].indexOf(value.event)<0) throw Error('invalid response');
+                receive(value);
+            } catch (_) { fail('Invalid message response');return; }
+        }
+        if (buffer.length>1024*1024) {fail('Message data too large');}
+    });
+    child.stderr.on('data',function () {}); // Never write private message data to the robot log.
+    child.on('error',function () { if(!closed){fail('Signal process failed');} });
+    child.on('close',function () { if(!closed){closed=true;receive({event:'closed'});} });
+    child.stdin.on('error',function () {});
+    return {close:stop,send:function (peer,body) {
+        if (closed || !child.stdin.writable) {receive({event:'error',message:'Messages disconnected'});return;}
+        child.stdin.write(JSON.stringify({command:'send',peer:peer,body:body})+'\n');
+    }, call:function (id,peer,action) {
+        if (!closed && child.stdin.writable) child.stdin.write(JSON.stringify({command:'call',id:id,peer:peer,action:action})+'\n');
+    }};
+};

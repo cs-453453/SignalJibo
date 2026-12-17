@@ -11,7 +11,7 @@ use crate::provisioning::proto;
 
 const PADDING_BLOCK: usize = 80;
 
-fn pad(message: &[u8]) -> Vec<u8> {
+pub(crate) fn pad(message: &[u8]) -> Vec<u8> {
     // Desktop's getPaddedMessageLength takes messageLength + 1, then includes
     // the terminator. The wire format is therefore one byte short of a block.
     let size = (message.len() + 2).div_ceil(PADDING_BLOCK) * PADDING_BLOCK - 1;
@@ -21,13 +21,13 @@ fn pad(message: &[u8]) -> Vec<u8> {
     padded
 }
 
-fn unpad(message: &[u8]) -> Result<&[u8], &'static str> {
+pub(crate) fn unpad(message: &[u8]) -> Result<&[u8], &'static str> {
     let end = message.iter().rposition(|&byte| byte != 0).ok_or("Missing text padding terminator")?;
     if message[end] != 0x80 { return Err("Invalid message padding"); }
     Ok(&message[..end])
 }
 
-fn encode_text(body: &str, timestamp: u64) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn encode_text(body: &str, timestamp: u64) -> Result<Vec<u8>, &'static str> {
     if body.trim().is_empty() || body.len() > 2048 || timestamp == 0 { return Err("Invalid text message"); }
     let message = proto::Content { content: Some(proto::content::Content::DataMessage(proto::DataMessage {
         body: Some(body.to_owned()), timestamp: Some(timestamp), ..Default::default()
@@ -35,7 +35,7 @@ fn encode_text(body: &str, timestamp: u64) -> Result<Vec<u8>, &'static str> {
     Ok(pad(&message.encode_to_vec()))
 }
 
-fn decode_text(padded: &[u8]) -> Result<(String, u64), &'static str> {
+pub(crate) fn decode_text(padded: &[u8]) -> Result<(String, u64), &'static str> {
     let content = proto::Content::decode(unpad(padded)?).map_err(|_| "Invalid message content")?;
     let Some(proto::content::Content::DataMessage(data)) = content.content else { return Err("Unsupported message type"); };
     // Do not accidentally treat group or expiring content as an ordinary direct message.

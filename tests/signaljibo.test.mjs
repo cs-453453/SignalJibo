@@ -11,7 +11,7 @@ function setup() {
         },
         changeView(options, done) { this.currentView = options.addView || null; done(); }
     };
-    const checks = [], accountEvents = [];
+    const checks = [], accountEvents = [], chats = [];
     class BeSkill { exit() {} destroy(done) {done();} }
     const Skill = createScreen({face: {views}}, BeSkill, (mode, done) => {
         const check = {mode, done, cancelled: false}; checks.push(check);
@@ -19,8 +19,11 @@ function setup() {
     }, (mode, event) => {
         const operation = {mode, event, cancelled: false}; accountEvents.push(operation);
         return () => {operation.cancelled = true;};
+    }, (demo, event) => {
+        const session = {demo, event, messages: [], calls: [], closed: false}; chats.push(session);
+        return {close() {session.closed = true;}, send(peer, body) {session.messages.push({peer, body});}, call(id,peer,action){session.calls.push({id,peer,action});}};
     });
-    return {skill: new Skill(), checks, accountEvents};
+    return {skill: new Skill(), checks, accountEvents, chats};
 }
 
 test('native status never claims messaging is available', () => {
@@ -52,20 +55,80 @@ test('retry and close invalidate previous results', () => {
     const {skill, checks, accountEvents} = setup(); skill.open(); checks[0].done('passed');
     const link = skill.view.getComponentById('link'); link.action.data.callback();
     assert.equal(skill.state, 'linkNotice');
-    assert.match(skill.view.getComponentById('detail').text, /in development/);
-    assert.equal(accountEvents.length, 0);
-    skill.primaryAction(); assert.equal(accountEvents[0].mode, 'state');
-    accountEvents[0].event({event:'state',state:'unlinked'});
-    assert.equal(accountEvents[1].mode,'link');
-    accountEvents[1].event({event:'qr',url:'sgnl://linkdevice?fixture'});
+    assert.match(skill.view.getComponentById('detail').text, /Development preview/);
+    assert.equal(accountEvents.length, 1);
+    skill.primaryAction(); assert.equal(accountEvents[1].mode, 'state');
+    accountEvents[1].event({event:'state',state:'unlinked'});
+    assert.equal(accountEvents[2].mode,'link');
+    accountEvents[2].event({event:'qr',url:'sgnl://linkdevice?fixture'});
     assert.equal(skill.state, 'qr'); assert.equal(skill.qr, 'sgnl://linkdevice?fixture');
     skill.back(); assert.equal(skill.state, 'passed'); assert.equal(skill.qr, null);
-    assert.equal(accountEvents[1].cancelled, true);
-    accountEvents[1].event({event:'linked'}); assert.equal(skill.state, 'passed');
+    assert.equal(accountEvents[2].cancelled, true);
+    accountEvents[2].event({event:'linked'}); assert.equal(skill.state, 'passed');
 });
 
 test('an existing pending account prevents another QR session', () => {
     const {skill, checks, accountEvents} = setup(); skill.open(); checks[0].done('passed');
-    skill.beginLink(); accountEvents[0].event({event:'state',state:'pending'});
-    assert.equal(skill.state,'pending'); assert.equal(accountEvents.length,1);
+    skill.beginLink(); accountEvents[1].event({event:'state',state:'pending'});
+    assert.equal(skill.state,'pending'); assert.equal(accountEvents.length,2);
+});
+
+test('synthetic conversation, touch composition and return to status', () => {
+    const {skill, checks, chats} = setup();
+    skill.open(); checks[0].done('passed');
+    skill.view.getComponentById('testChat').action.data.callback();
+    const chat = chats[0];
+    assert.equal(chat.demo, true);
+    chat.event({event:'connected'});
+    chat.event({event:'history',messages:[{peer:'test-peer',body:'Hello',outgoing:false}]});
+    assert.equal(skill.peer,'test-peer');
+    assert.equal(skill.view.getComponentById('chTitle').text,'Test messages');
+    assert.equal(skill.view.getComponentById('chLine0').text,'Them: Hello');
+    skill.view.getComponentById('chCompose').action.data.callback();
+    skill.typeKey('h'); skill.typeKey('i');
+    skill.finishKeyboard();
+    assert.deepEqual(chat.messages,[{peer:'test-peer',body:'hi'}]);
+    chat.event({event:'history',messages:[{peer:'test-peer',body:'hi',outgoing:true}]});
+    assert.equal(skill.view.getComponentById('chLine0').text,'You: hi');
+    skill.back();
+    assert.equal(chat.closed,true);
+    chat.event({event:'closed'});
+    assert.equal(skill.state,'passed');
+});
+
+test('already linked account opens conversation view after native check', () => {
+    const {skill, checks, accountEvents, chats} = setup();
+    skill.open(); checks[0].done('passed');
+    accountEvents[0].event({event:'state',state:'linked'});
+    assert.equal(skill.state,'chat');
+    assert.equal(chats[0].demo,false);
+});
+
+test('incoming accept screen responds only to its touch buttons', () => {
+    const {skill, checks, chats} = setup();
+    skill.open(); checks[0].done('passed'); skill.startChat(true);
+    const chat = chats[0];
+    chat.event({event:'call',id:'42',peer:'test-peer',state:'ringing',video:true,expires:Date.now()+60000});
+    assert.equal(skill.state,'ringing');
+    assert.equal(skill.view.getComponentById('callAccept').display.visible,true);
+    skill.back();
+    assert.deepEqual(chat.calls,[]);
+    assert.equal(skill.state,'ringing');
+    skill.view.getComponentById('callAccept').action.data.callback();
+    assert.deepEqual(chat.calls,[{id:'42',peer:'test-peer',action:'accept'}]);
+    chat.event({event:'call',id:'42',peer:'test-peer',state:'test-accepted'});
+    assert.equal(skill.state,'chat');
+    assert.match(skill.chatNotice,/simulated media/);
+    skill.close();
+});
+
+test('live incoming preview has a touch decline but no unsupported video answer', () => {
+    const {skill, checks, chats} = setup();
+    skill.open(); checks[0].done('passed'); skill.startChat(false);
+    const chat = chats[0];
+    chat.event({event:'call',id:'100',peer:'live-peer',state:'ringing',video:true,expires:Date.now()+60000});
+    assert.equal(skill.view.getComponentById('callAccept').display.visible,false);
+    skill.view.getComponentById('callDecline').action.data.callback();
+    assert.deepEqual(chat.calls,[{id:'100',peer:'live-peer',action:'decline'}]);
+    skill.close();
 });

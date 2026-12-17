@@ -5,6 +5,8 @@ mod network;
 mod registration;
 mod account_state;
 mod messages;
+mod protocol_store;
+mod chat;
 
 use libsignal_provisioning::{RecvProvisionCiphertextState, encrypt_provision_message};
 
@@ -33,7 +35,8 @@ fn check_provisioning() -> Result<(), Box<dyn std::error::Error>> {
 
 fn main() -> std::process::ExitCode {
     let argument = std::env::args().nth(1);
-    if matches!(argument.as_deref(), Some("--probe-network" | "--link" | "--state")) {
+    if argument.as_deref() == Some("--chat-demo") { return run_network(chat::demo(), "closed"); }
+    if matches!(argument.as_deref(), Some("--probe-network" | "--link" | "--state" | "--chat")) {
         if argument.as_deref() == Some("--probe-network") {
             return run_network(network::probe(), "network");
         }
@@ -49,6 +52,7 @@ fn main() -> std::process::ExitCode {
             println!("{}", serde_json::json!({"event":"state","state":store.status()}));
             return std::process::ExitCode::SUCCESS;
         }
+        if argument.as_deref() == Some("--chat") { return run_network(chat::run(&store), "closed"); }
         return run_network(network::link(&store, |event| println!("{event}")), "linked");
     }
     if argument.as_deref() != Some("--self-test") {

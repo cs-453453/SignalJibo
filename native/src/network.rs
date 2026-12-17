@@ -4,7 +4,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use libsignal_net::{
-    chat::{ChatConnection, Request, ws::ListenerEvent, server_requests::ProvisioningEvent},
+    chat::{ChatConnection, ChatHeaders, Request, ws::ListenerEvent, server_requests::ProvisioningEvent},
     connect_state::{ConnectState, ConnectionResources, DefaultConnectorFactory, PreconnectingFactory, SUGGESTED_CONNECT_CONFIG},
     env::{PROD, StaticIpOrder, UserAgent, constants::{CHAT_PROVISIONING_PATH, CHAT_WEBSOCKET_PATH}},
     infra::{EnableDomainFronting, OverrideNagleAlgorithm, dns::DnsResolver, route::{DirectOrProxyMode, DirectOrProxyProvider}, utils::no_network_change_events},
@@ -12,7 +12,7 @@ use libsignal_net::{
 use tokio::sync::mpsc;
 use crate::{account_state::AccountState, provisioning::ProvisioningSession, registration::PreparedRegistration};
 
-async fn connect(path: &'static str, listener: Box<dyn FnMut(ListenerEvent) + Send>) -> Result<ChatConnection, &'static str> {
+pub(crate) async fn connect(path: &'static str, listener: Box<dyn FnMut(ListenerEvent) + Send>, headers: Option<ChatHeaders>) -> Result<ChatConnection, &'static str> {
     let env = &PROD;
     let network = no_network_change_events();
     let dns = DnsResolver::new_with_static_fallback(env.static_fallback(StaticIpOrder::HARDCODED), &network);
@@ -31,7 +31,7 @@ async fn connect(path: &'static str, listener: Box<dyn FnMut(ListenerEvent) + Se
     };
     let pending = tokio::time::timeout(Duration::from_secs(15), ChatConnection::start_connect_with(
         resources, env.chat_domain_config.connect.service, route_provider, path,
-        &agent, env.chat_ws_config, None, "signaljibo-provisioning")).await
+        &agent, env.chat_ws_config, headers, "signaljibo-provisioning")).await
         .map_err(|_| "Signal connection timed out")?.map_err(|_| "Signal connection failed")?;
     Ok(ChatConnection::finish_connect(tokio::runtime::Handle::current(), pending, HashMap::new(), false, listener))
 }
@@ -40,7 +40,7 @@ async fn provisioning_connection() -> Result<(ChatConnection, mpsc::Receiver<Pro
     let (sender, receiver) = mpsc::channel(8);
     let connection = connect(CHAT_PROVISIONING_PATH, Box::new(move |event| {
         if let Ok(event) = ProvisioningEvent::try_from(event) { let _ = sender.try_send(event); }
-    })).await?;
+    }), None).await?;
     Ok((connection, receiver))
 }
 
@@ -127,7 +127,7 @@ pub async fn link(store: &AccountState, emit: impl Fn(serde_json::Value)) -> Res
 async fn submit_registration(store: &AccountState, prepared: PreparedRegistration) -> Result<(), &'static str> {
     let body = serde_json::to_vec(&prepared.upload_request()?).map_err(|_| "Could not encode registration request")?;
     let authorization = http::HeaderValue::from_str(&prepared.authorization()).map_err(|_| "Invalid account credentials")?;
-    let connection = connect(CHAT_WEBSOCKET_PATH, Box::new(|_| {})).await?;
+    let connection = connect(CHAT_WEBSOCKET_PATH, Box::new(|_| {}), None).await?;
     // Persist the generated private prekeys before sending any request. A timeout
     // after the server accepts the device must never cause silent credential loss.
     if let Err(error) = store.begin(&prepared.private_state(None)?) {

@@ -7,7 +7,7 @@ var path = require('path');
 // BEacon installs skills without execute permission. The system loader can
 // launch a dynamically linked binary directly from the read-only skill folder.
 function launch(root, mode, directory) {
-    var flag = {network: '--probe-network', link: '--link', state: '--state'}[mode] || '--self-test';
+    var flag = {network: '--probe-network', link: '--link', state: '--state', chat: '--chat', chatDemo: '--chat-demo'}[mode] || '--self-test';
     var args = [flag];
     if (directory) args.push(directory);
     var bin = path.join(root, 'bin'), binary = path.join(bin, 'signaljibo-native');

@@ -35,6 +35,7 @@ def stage(libsignal, native, desktop):
     shutil.copytree(native, destination)
     for schema in ("DeviceMessages.proto", "DeviceName.proto", "SignalService.proto"):
         shutil.copy2(desktop / "protos" / schema, destination / schema)
+    (destination / "trust-roots.json").write_text(json.dumps(json.loads((desktop / "config/production.json").read_text())["serverTrustRoots"]))
     manifest.write_text(original.replace(marker, marker + '    "signaljibo-native",\n', 1))
 
 

@@ -9,9 +9,9 @@ connection. The existing TeleJibo implementation remains the reference skill.
 
 The experimental BEam skill is installable and runs locally. It uses Signal Desktop’s exact release-specific protobuf schemas and the matching native libsignal source. It implements provisioning-envelope authentication, QR route generation, direct TLS provisioning connections, signed and post-quantum prekey generation, encrypted device names, request preparation, and private linked-account state.
 
-The face interface follows TeleJibo’s native labels and gradient action buttons. The linking preview displays a real Signal provisioning QR, refreshes it, and cancels when the user leaves. The native registration request path is implemented but has not been validated with a real Signal account. Messages and calls are still in development. No production client release is available.
+The face interface follows TeleJibo’s native labels and gradient action buttons. The linking preview displays a real Signal provisioning QR, refreshes it, and cancels when the user leaves. The native registration request path is implemented but has not been validated with a real Signal account. The preview includes direct-message conversation history, a touchscreen keyboard, authenticated Signal chat transport, persistent ratchet state and a synthetic test conversation. Live account linking and messaging are still unverified. The background service retains the authenticated connection after the face closes and opens SignalJibo when an authenticated call offer arrives. Incoming-call controls use touchscreen callbacks only. The synthetic call screen can be answered and declined, and the live preview can decline; the live answer control is unavailable pending the media engine. Video calls remain in development. No production client release is available.
 
-The self-test also exercises the desktop text protobuf format, padding, PQXDH session setup, and encrypted text in both directions with synthetic identities. No real account or message is involved in these cryptographic tests.
+The self-test also exercises the desktop text protobuf format, padding, PQXDH session setup, and encrypted text in both directions with synthetic identities. The synthetic chat additionally exercises provisioning and registration response handling for both identities, encrypted service envelopes, persistent session restoration and replay rejection. No real account or message is involved in these tests.
 
 ## Upstream automation
 
@@ -21,20 +21,18 @@ baseline tag on code changes. It finds stable and beta GitHub releases published
 since 2026-12-10, selects their exact tags, then reads each pinned
 `@signalapp/libsignal-client` version from its Desktop `package.json`.
 
-The job builds the standalone native helper from the matching libsignal tag, runs the upstream provisioning tests, cross-builds for Jibo, runs the cryptographic and live connection checks with QEMU, and uploads an ARM artifact with both upstream commit IDs.
+The job builds the standalone native helper from the matching libsignal tag, runs the upstream provisioning tests, cross-builds for Jibo, runs the cryptographic and live connection checks with QEMU, and uploads an ARM artifact with both upstream commit IDs. The matching RingRTC incoming/outgoing state machine tests run with its simulated WebRTC backend on a separate job. ARM smoke tests also validate encrypted synthetic call offers and touch-only state handling.
 These artifacts include an installable development ZIP. Once merged to the default branch, each successful native run publishes a corresponding clearly labeled development prerelease using a `signaljibo-preview-` tag. A failed build publishes no release. Ordinary client releases remain unavailable until the linked-device functionality is complete. The ARM binary uses the same relocation-layout correction as TeleJibo for the robot’s archived glibc loader.
 
 ## Hardware validation
 
-On 2026-12-16, the v0.1.2 development skill passed the native compatibility check on a physical Jibo running BEam 3.2.2 using Signal Desktop v8.38.0 and libsignal v0.108.8. Both the QR route and encrypted provisioning envelope passed on-device. The subsequent v0.1.3 build also passed the real Signal provisioning WebSocket connection on the same physical robot using the upstream BoringSSL transport. The v0.1.4 build also passed registration-request and signed post-quantum prekey checks. Version 0.1.5 displayed a real QR and canceled the session on the same physical Jibo. Version 0.1.6 also passed the two-way encrypted text and replay rejection self-test on-device.
+On 2026-12-16, the v0.1.2 development skill passed the native compatibility check on a physical Jibo running BEam 3.2.2 using Signal Desktop v8.38.0 and libsignal v0.108.8. Both the QR route and encrypted provisioning envelope passed on-device. The subsequent v0.1.3 build also passed the real Signal provisioning WebSocket connection on the same physical robot using the upstream BoringSSL transport. The v0.1.4 build also passed registration-request and signed post-quantum prekey checks. Version 0.1.5 displayed a real QR and canceled the session on the same physical Jibo. Version 0.1.6 also passed the two-way encrypted text and replay rejection self-test on-device. On 2026-12-17, v0.1.7 ran the synthetic conversation on the physical robot: tapping the touchscreen keyboard sent “test” and displayed the encrypted reply “Received: test”. Version 0.1.8 received a synthetic encrypted incoming video offer, showed physical touch-only Answer and Decline buttons, and accepted a test call. The closed-skill test returned Jibo to idle for five seconds, automatically reopened the skill from its background service, and showed the same incoming-call screen. Declining the call and closing the skill returned Jibo to idle.
 
 ## Remaining work before public releases
 
 - Validate actual device registration with a linked test account. Upload one-time prekeys and complete the post-registration synchronization, recovery and unlink flows.
-- Port session storage, message receiver and sender, contact and conversation
-  synchronization, retry/receipt handling and identity-change verification.
-- Implement conversation paging, message history and composition in the native face UI. Add call support with Signal's RingRTC
-  once its ARMv7 portability is established.
+- Validate the authenticated transport and persisted sessions with a linked test account. Finish contact synchronization, prekey replenishment, retry/receipt handling and identity-change verification.
+- Complete call media with Signal’s RingRTC. Background offer handling and touch-only ring UI are implemented. Desktop v8.38.0 pins RingRTC v2.76.0 (WebRTC 8037f). Its desktop build script accepts x86, x86-64 and ARM64; Jibo requires ARMv7 hard-float Linux and glibc 2.17. RingRTC’s Android ARMv7 build targets Android libc. A compatible native WebRTC build plus real camera and audio integration are required before testing video on Jibo.
 - Verify against a real linked test account and physical Jibo, including old
   glibc compatibility, disconnects, relinking, and package size.
 - Package the finished standalone client with BEacon metadata, then publish a

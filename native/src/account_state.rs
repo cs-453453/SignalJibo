@@ -40,6 +40,24 @@ impl AccountState {
         fs::remove_file(self.pending()).map_err(|_| "Could not remove pending registration")?;
         self.sync_directory()
     }
+    pub fn load_linked(&self) -> Result<Value, &'static str> {
+        serde_json::from_reader(File::open(self.linked()).map_err(|_| "Account is not linked")?).map_err(|_| "Invalid account file")
+    }
+    pub fn load_chat<T: serde::de::DeserializeOwned>(&self) -> Result<Option<T>, &'static str> {
+        match File::open(self.directory.join("chat-state.json")) {
+            Ok(file) => serde_json::from_reader(file).map(Some).map_err(|_| "Invalid chat state"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err("Could not open chat state"),
+        }
+    }
+    pub fn save_chat<T: serde::Serialize>(&self, value: &T) -> Result<(), &'static str> {
+        let path = self.directory.join("chat-state.tmp");
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path).map_err(|_| "Could not save chat state")?;
+        serde_json::to_writer(&mut file, value).map_err(|_| "Could not serialize chat state")?;
+        file.write_all(b"\n").and_then(|_| file.sync_all()).map_err(|_| "Could not sync chat state")?;
+        fs::rename(&path, self.directory.join("chat-state.json")).map_err(|_| "Could not finalize chat state")?;
+        self.sync_directory()
+    }
     // A definite rejection means the server did not register this request. The
     // caller must retain the file for timeouts and uncertain responses.
     pub fn rejected(&self) -> Result<(), &'static str> {

@@ -4,6 +4,8 @@
 // clear setup steps, a QR plate and the usual swipe-down escape.
 var path = require('path');
 var qrFactory = require('../vendor/qrcode');
+var chatView = require('./chat-view');
+var CallTone = require('./call-tone');
 var messages = {
     checking: ['Checking compatibility…', 'One moment'],
     missing: ['Development build', 'Native Signal component is missing'],
@@ -12,17 +14,18 @@ var messages = {
     connecting: ['Connecting to Signal…', 'One moment'],
     connected: ['Signal connection passed', 'Ready to link your phone'],
     networkFailed: ['Could not reach Signal', 'Check Jibo’s internet connection and try again'],
-    linkNotice: ['Link your phone', 'Preview: messaging and calls are in development'],
+    linkNotice: ['Link your phone', 'Development preview: your phone will approve linking'],
     linkWaiting: ['Opening Signal…', 'Getting a fresh linking code'],
     registering: ['Linking your phone…', 'Please wait while Signal registers Jibo'],
-    linked: ['Phone linked', 'Messaging and calls are in development'],
+    linked: ['Phone linked', 'Open messages to connect to Signal'],
     pending: ['Link needs review', 'Check Linked Devices on your phone'],
     linkFailed: ['Could not link Signal', 'Please try again']
 };
 var QR_STATES = ['qr', 'linkWaiting'];
+var CALL_COMPONENTS = ['callTitle','callPeer','callHint','callAccept','callAcceptText','callDecline','callDeclineText'];
 function ownIcon(name) { return path.join(__dirname, '..', 'resources', 'icons', name + '.png'); }
 
-module.exports = function createScreen(jibo, BeSkill, check, account) {
+module.exports = function createScreen(jibo, BeSkill, check, account, chat, backgroundTest) {
     return class SignalJiboScreen extends BeSkill {
         constructor() {
             super(...arguments);
@@ -34,6 +37,9 @@ module.exports = function createScreen(jibo, BeSkill, check, account) {
             this.qr = null;
             this.qrSprite = null;
             this.qrTexture = null;
+            this.history = []; this.peer = null; this.contactPage = 0; this.chatNotice = ''; this.chatSession = null; this.draft = ''; this.demo = false; this.upper = false; this.canTestBackground=!!backgroundTest;
+            this.incoming = null; this.callTimer = null;
+            this.ringTone = new CallTone(jibo,{warn:function(){}},{src:'jibo-anim-db-animations://audio/device/ds_double_pulse_01.m4a',volume:0.7});
         }
         active() {
             var views = jibo.face.views;
@@ -53,7 +59,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account) {
             }
             var accent = [0x25F2FB, 0x107799], neutral = [0x58586D, 0x282735];
             var back = 'core://resources/actionIcons/back.png';
-            return {viewConfig: {type: 'View', id: 'signaljibo', category: 'gui', ignoreSwipeDown: true, transitionStageOnly: true},
+            var config = {viewConfig: {type: 'View', id: 'signaljibo', category: 'gui', ignoreSwipeDown: true, transitionStageOnly: true},
                 componentConfigs: [label('title', 'SignalJibo', 640, 82, 64, 1090, '#FFFFFF'),
                     label('status', messages.checking[0], 640, 280, 54, 1090, '#FFFFFF'),
                     label('detail', messages.checking[1], 640, 350, 36, 1090, '#BBC6CA'),
@@ -69,7 +75,18 @@ module.exports = function createScreen(jibo, BeSkill, check, account) {
                     label('qrStep3', '3. Tap + and scan the code', 390, 358, 40, 680, '#FFFFFF'),
                     label('qrHint', 'Waiting for scan…', 390, 430, 34, 630, '#BBC6CA'),
                     button('qrCancel', back, 313, 492, neutral, function () { self.back(); }),
-                    label('qrCancelText', 'Cancel', 386, 662, 34, 255, '#FFFFFF')]};
+                    label('qrCancelText', 'Cancel', 386, 662, 34, 255, '#FFFFFF'),
+                    {type:'Button',id:'testChat',assets:[],position:{x:915,y:35},hitArea:{x:0,y:0,width:320,height:95},action:{type:views.ActionData.CALLBACK,data:{callback:function(){if(self.active())self.startChat(true);}}}},
+                    label('testChatLabel','Test chat',1065,85,32,300,'#25F2FB'),
+                    label('callTitle','Incoming video call',640,110,64,1100,'#FFFFFF'),
+                    label('callPeer',' ',640,242,44,1100,'#25F2FB'),
+                    label('callHint','Tap a button to respond',640,350,36,1100,'#BBC6CA'),
+                    button('callAccept', 'core://resources/actionIcons/ok.png', 332, 435, [0x23BD78,0x126C49], function () { self.respondCall('accept'); }),
+                    label('callAcceptText','Answer',404,615,36,280,'#FFFFFF'),
+                    button('callDecline', 'core://resources/actionIcons/cancel.png', 800, 435, [0xF2474B,0xA3202E], function () { self.respondCall('decline'); }),
+                    label('callDeclineText','Decline',872,615,36,280,'#FFFFFF')]};
+            config.componentConfigs=config.componentConfigs.concat(chatView.components(views,self,label,button,ownIcon));
+            return config;
         }
         open() {
             if (this.view) return;
@@ -88,6 +105,23 @@ module.exports = function createScreen(jibo, BeSkill, check, account) {
             if (!this.view || this.view.state === 'destroyed') return;
             var isQr = QR_STATES.indexOf(this.state) >= 0;
             var self = this;
+            var isChat=this.state==='chat'||this.state==='keyboard';
+            var isCall=this.state==='ringing';
+            CALL_COMPONENTS.forEach(function(id){self.show(id,isCall);});
+            chatView.names.forEach(function(id){self.show(id,self.state==='chat');});
+            chatView.keys.forEach(function(id){self.show(id,self.state==='keyboard');});
+            if(isChat||isCall){
+                ['title','status','detail','back','backText','retry','retryText','link','linkText','testChat','testChatLabel','qrTitle','qrStep1','qrStep2','qrStep3','qrHint','qrCancel','qrCancelText'].forEach(function(id){self.show(id,false);});
+                self.clearQr();
+                if(isCall){
+                    this.view.getComponentById('callTitle').text = this.demo ? 'Test incoming call' : (this.incoming.video?'Incoming video call':'Incoming audio call');
+                    this.view.getComponentById('callPeer').text = this.demo ? 'Test contact' : String(this.incoming.peer).slice(0,36);
+                    this.view.getComponentById('callHint').text = this.demo ? 'Synthetic call • tap to respond' : 'Video engine is still in development';
+                    self.show('callAccept',this.demo);self.show('callAcceptText',this.demo);
+                }else chatView.render(self);
+                return;
+            }
+            ['testChat','testChatLabel'].forEach(function(id){self.show(id,!!chat && !isQr && ['passed','connected','networkFailed'].indexOf(self.state)>=0);});
             ['title', 'status', 'detail', 'back', 'backText'].forEach(function (id) { self.show(id, !isQr); });
             ['qrTitle', 'qrStep1', 'qrStep2', 'qrStep3', 'qrHint', 'qrCancel', 'qrCancelText'].forEach(function (id) { self.show(id, isQr); });
             if (isQr) {
@@ -102,9 +136,9 @@ module.exports = function createScreen(jibo, BeSkill, check, account) {
             this.view.getComponentById('detail').text = (this.state === 'failed' || this.state === 'networkFailed' || this.state === 'linkFailed') && this.diagnostic ? this.diagnostic : copy[1];
             var busy = ['checking', 'connecting', 'registering'].indexOf(this.state) >= 0;
             var canLink = account && ['passed', 'connected', 'networkFailed'].indexOf(this.state) >= 0;
-            var canRetry = !busy && ['linked', 'pending'].indexOf(this.state) < 0;
+            var canRetry = !busy && this.state!=='pending' && (this.state!=='linked'||!!chat);
             this.view.getComponentById('retryText').text = this.state === 'linkNotice' ? 'Continue' :
-                this.state === 'passed' ? 'Check connection' : 'Try again';
+                this.state === 'linked' ? 'Open messages' : this.state === 'passed' ? 'Check connection' : 'Try again';
             ['retry', 'retryText'].forEach(function (id) { self.show(id, canRetry); });
             ['link', 'linkText'].forEach(function (id) { self.show(id, !!canLink); });
         }
@@ -141,10 +175,14 @@ module.exports = function createScreen(jibo, BeSkill, check, account) {
             this.cancel = null; this.qr = null; this.clearQr();
         }
         primaryAction() {
+            if (this.state === 'linked' && chat) { this.startChat(false); return; }
             if (this.state === 'linkNotice' || this.state === 'linkFailed') { this.beginLink(); return; }
             this.runCheck(['passed', 'connected', 'networkFailed'].indexOf(this.state) >= 0 ? 'network' : 'native');
         }
         back() {
+            if(this.state==='ringing')return;
+            if(this.state==='keyboard'){this.state='chat';this.render();return;}
+            if(this.state==='chat'){this.cancelCurrent();if(this.chatSession)this.chatSession.close();this.chatSession=null;this.state=this.demo?'passed':'linked';this.render();return;}
             if (QR_STATES.indexOf(this.state) >= 0 || this.state === 'linkNotice' || this.state === 'linkFailed') {
                 this.cancelCurrent(); this.state = 'passed'; this.render(); return;
             }
@@ -161,6 +199,17 @@ module.exports = function createScreen(jibo, BeSkill, check, account) {
                 self.diagnostic = diagnostic || '';
                 self.state = Object.prototype.hasOwnProperty.call(messages, result) ? result : 'failed';
                 self.render();
+                if(mode==='native'&&result==='passed'&&backgroundTest&&backgroundTest.incoming()){self.startChat(true,true);return;}
+                if (mode === 'native' && result === 'passed' && account && chat) self.checkLinkedState();
+            });
+        }
+        checkLinkedState() {
+            this.cancelCurrent();
+            var self = this, generation = this.generation;
+            this.cancel = account('state', function (message) {
+                if (self.generation !== generation || !self.view) return;
+                if (message.event === 'state' && message.state === 'linked') self.startChat(false);
+                else if (message.event === 'state' && message.state === 'pending') { self.state='pending'; self.render(); }
             });
         }
         beginLink() {
@@ -173,6 +222,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account) {
                 if (message.event === 'state') {
                     if (message.state === 'unlinked') { self.startLink(); return; }
                     self.state = message.state; self.render();
+                    if(message.state==='linked'&&chat)self.startChat(false);
                 } else if (message.event === 'error') {
                     self.state = 'linkFailed'; self.diagnostic = message.message; self.render();
                 }
@@ -195,9 +245,72 @@ module.exports = function createScreen(jibo, BeSkill, check, account) {
                 self.render();
             });
         }
+        startChat(demo, backgroundDemo) {
+            if(!chat)return;
+            this.cancelCurrent();if(this.chatSession)this.chatSession.close();
+            var self=this,generation=this.generation;
+            this.clearIncoming();this.demo=demo;this.history=[];this.peer=null;this.contactPage=0;this.state='chat';this.chatNotice='Connecting…';this.render();
+            var receive=function(message){
+                if(self.generation!==generation||!self.view)return;
+                if(message.event==='connected')self.chatNotice='';
+                else if(message.event==='history'){
+                    self.history=Array.isArray(message.messages)?message.messages:[];if(self.chatNotice==='Sending…')self.chatNotice='';
+                    if(!self.peer&&self.history.length)self.peer=self.history[self.history.length-1].peer;
+                }else if(message.event==='error')self.chatNotice=String(message.message||'Message error').slice(0,84);
+                else if(message.event==='closed'){self.chatNotice='Disconnected';self.clearIncoming();if(self.state==='ringing')self.state='chat';}
+                else if(message.event==='call') {
+                    if(message.state==='ringing')self.ring(message);
+                    else if(self.incoming&&self.incoming.id===message.id&&self.incoming.peer===message.peer){
+                        self.clearIncoming();self.state='chat';
+                        self.chatNotice=message.state==='test-accepted'?'Test call answered • simulated media':'Call ended';
+                    }
+                }
+                self.render();
+            };
+            this.chatSession=backgroundDemo?backgroundTest.attach(receive):chat(demo,receive);
+        }
+        clearIncoming(){
+            clearTimeout(this.callTimer);this.callTimer=null;this.incoming=null;this.ringTone.stop();
+        }
+        ring(message){
+            if(!message.id||!message.peer||message.expires<=Date.now())return;
+            this.clearIncoming();this.incoming=message;this.state='ringing';this.ringTone.start();
+            var self=this;
+            this.callTimer=setTimeout(function(){
+                self.clearIncoming();if(self.state==='ringing'){self.state='chat';self.chatNotice='Missed call';self.render();}
+            },Math.min(60000,message.expires-Date.now()));
+        }
+        respondCall(action){
+            if(this.state!=='ringing'||!this.incoming||!this.chatSession)return;
+            if(action==='accept'&&!this.demo)return;
+            this.ringTone.stop();
+            this.chatSession.call(this.incoming.id,this.incoming.peer,action);
+        }
+        testCall(){
+            if(this.demo&&this.chatSession)this.chatSession.call('','','test');
+        }
+        testBackgroundCall(){
+            if(this.demo&&backgroundTest){backgroundTest.schedule();this.exit({noElementsOfSurprise:true});}
+        }
+        peers(){var seen={};var peers=[];this.history.slice().reverse().forEach(function(item){if(!seen[item.peer]){seen[item.peer]=true;peers.push(item.peer);}});return peers;}
+        selectPeer(i){var peer=this.peers()[this.contactPage*4+i];if(peer){this.peer=peer;this.render();}}
+        pageContacts(direction){this.contactPage=Math.max(0,Math.min(Math.ceil(this.peers().length/4)-1,this.contactPage+direction));this.render();}
+        beginKeyboard(mode){if(mode==='body'&&!this.peer)return;this.keyboardMode=mode;this.draft='';this.upper=false;this.state='keyboard';this.render();}
+        typeKey(key){if(this.draft.length<(this.keyboardMode==='peer'?80:2048)){this.draft+=this.upper?key.toUpperCase():key;this.render();}}
+        eraseKey(){this.draft=this.draft.slice(0,-1);this.render();}
+        finishKeyboard(){
+            var value=this.draft.trim();if(!value)return;
+            if(this.keyboardMode==='peer'){
+                if(!/^(?:PNI:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)){this.chatNotice='Enter a Signal service ID (UUID)';this.state='chat';this.render();return;}
+                this.peer=value;this.chatNotice='';
+            }else if(this.chatSession){this.chatSession.send(this.peer,value);this.chatNotice='Sending…';}
+            this.draft='';this.state='chat';this.render();
+        }
         close(done) {
             done = done || function () {};
             this.cancelCurrent();
+            this.clearIncoming();
+            if(this.chatSession)this.chatSession.close();this.chatSession=null;
             if (!this.view) { done(); return; }
             var views = jibo.face.views, self = this;
             if (views.currentView !== this.view) { this.view = null; done(); return; }
