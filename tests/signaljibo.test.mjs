@@ -279,3 +279,22 @@ test('connected call controls toggle the microphone and camera by touch', () => 
     assert.deepEqual(cameras,[false,true]);
     skill.close();
 });
+
+test('video attachment controls pause, resume, seek, and toggle fullscreen safely', () => {
+    const {skill,checks}=setup();skill.open();checks[0].done('passed');
+    skill.state='attachment';skill.attachmentPreview={type:'video/webm'};
+    const element={duration:120,currentTime:10,paused:false,ended:false,pause(){this.paused=true;},play(){this.paused=false;}};
+    skill.attachmentElement=element;
+    const position=[];skill.attachmentSprite={position:{set(x,y){position.push([x,y]);}},width:640,height:360,destroy(){}};skill.attachmentTexture={destroy(){}};
+    skill.render();assert.equal(skill.view.getComponentById('playerPlayLabel').text,'Pause');
+    skill.view.getComponentById('playerPlay').action.data.callback();assert.equal(element.paused,true);
+    assert.equal(skill.view.getComponentById('playerPlayLabel').text,'Play');
+    skill.view.getComponentById('playerSeek10').action.data.callback();assert.equal(element.currentTime,60);
+    assert.equal(skill.view.getComponentById('playerTime').text,'1:00 / 2:00');assert.equal(element.paused,true);
+    skill.view.getComponentById('playerFullscreen').action.data.callback();assert.equal(skill.attachmentSprite.width,1280);
+    assert.deepEqual(position[0],[0,0]);assert.equal(skill.view.getComponentById('attachmentTitle').display.visible,false);
+    skill.view.getComponentById('playerFullscreen').action.data.callback();assert.deepEqual(position[1],[320,155]);
+    element.ended=true;element.currentTime=120;skill.view.getComponentById('playerPlay').action.data.callback();assert.equal(element.currentTime,0);
+    skill.cancelAttachment();assert.equal(skill.attachmentFullscreen,false);assert.equal(skill.attachmentElement,null);
+    skill.close();
+});

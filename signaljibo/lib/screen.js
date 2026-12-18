@@ -8,6 +8,7 @@ var chatView = require('./chat-view');
 var messageView = require('./message-view');
 var CallTone = require('./call-tone');
 var attachments = require('./attachments');
+var player = require('./video-player');
 var messages = {
     checking: ['Checking compatibility…', 'One moment'],
     missing: ['Development build', 'Native Signal component is missing'],
@@ -44,7 +45,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             this.history = []; this.contacts={}; this.blocked=[]; this.peer = null; this.contactPage = 0; this.searchQuery=''; this.messagePage=0; this.messageTarget=null;this.detailPage=0;this.confirmDelete=false; this.chatNotice = ''; this.chatSession = null; this.draft = ''; this.demo = false; this.upper = false; this.canTestBackground=!!backgroundTest;
             this.incoming = null; this.callTimer = null;
             this.mediaAvailable=!!(media&&media.available());this.mediaSession=null;this.mediaReady=false;this.pendingSignals=[];this.mediaPending=null;this.mediaStatus='';this.mediaVideo=true;this.mediaConnected=false;this.micEnabled=true;this.cameraEnabled=true;this.ownPeer=null;this.videoCanvas=null;this.videoTexture=null;this.videoSprite=null;
-            this.canRecordVideo=attachments.supportedVideo();this.attachmentJob=null;this.attachmentPreview=null;this.attachmentUrl=null;this.attachmentSprite=null;this.attachmentTexture=null;this.attachmentElement=null;this.attachmentTimer=null;this.attachmentItem=null;this.attachmentIndex=0;
+            this.canRecordVideo=attachments.supportedVideo();this.attachmentJob=null;this.attachmentPreview=null;this.attachmentUrl=null;this.attachmentSprite=null;this.attachmentTexture=null;this.attachmentElement=null;this.attachmentTimer=null;this.attachmentItem=null;this.attachmentIndex=0;this.attachmentFullscreen=false;
             this.ringTone = new CallTone(jibo,{warn:function(){}},{src:'jibo-anim-db-animations://audio/device/ds_double_pulse_01.m4a',volume:0.7});
         }
         active() {
@@ -107,7 +108,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                     label('attachmentBackText','Back',162,595,36,220,'#FFFFFF'),
                     label('attachmentNextText','Next attachment',640,680,32,400,'#25F2FB'),
                     {type:'Button',id:'attachmentNext',assets:[],position:{x:440,y:625},hitArea:{x:0,y:0,width:400,height:90},action:{type:views.ActionData.CALLBACK,data:{callback:function(){if(self.active())self.nextAttachment();}}}}]};
-            config.componentConfigs=config.componentConfigs.concat(chatView.components(views,self,label,button,ownIcon),messageView.components(views,self,label));
+            config.componentConfigs=config.componentConfigs.concat(chatView.components(views,self,label,button,ownIcon),messageView.components(views,self,label),player.components(views,self,label));
             return config;
         }
         open() {
@@ -135,6 +136,8 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             var isMessage=this.state==='message';
             messageView.names.forEach(function(id){self.show(id,isMessage);});
             ATTACHMENT_COMPONENTS.forEach(function(id){self.show(id,isAttachment);});
+            var isPlayer=isAttachment&&this.attachmentPreview&&this.attachmentPreview.type.indexOf('video/')===0&&this.attachmentElement;
+            player.names.forEach(function(id){self.show(id,!!isPlayer);});
             MEDIA_COMPONENTS.forEach(function(id){self.show(id,isMedia);});
             if(!isMedia)self.clearVideo();
             CALL_COMPONENTS.forEach(function(id){self.show(id,isCall);});
@@ -149,6 +152,11 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                     this.view.getComponentById('attachmentHint').text=this.attachmentStatus||' ';
                     self.show('attachmentSend',!!(this.attachmentPreview&&!this.attachmentItem));self.show('attachmentSendText',!!(this.attachmentPreview&&!this.attachmentItem));
                     var next=!!(this.attachmentItem&&this.attachmentItem.attachments&&this.attachmentItem.attachments.length>1);self.show('attachmentNext',next);self.show('attachmentNextText',next);
+                    if(isPlayer){
+                        ['attachmentBack','attachmentBackText','attachmentSend','attachmentSendText','attachmentNext','attachmentNextText'].forEach(function(id){self.show(id,false);});
+                        self.show('attachmentTitle',!this.attachmentFullscreen);self.show('attachmentHint',!this.attachmentFullscreen||!!this.attachmentStatus);
+                        player.render(this);
+                    }
                 }else if(isCall){
                     this.view.getComponentById('callTitle').text = this.demo ? 'Test incoming call' : (this.incoming.video?'Incoming video call':'Incoming audio call');
                     this.view.getComponentById('callPeer').text = this.demo ? 'Test contact' : String(this.contacts[this.incoming.peer]||this.incoming.peer).slice(0,36);
@@ -397,6 +405,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             this.attachmentUrl=URL.createObjectURL(new Blob([new Uint8Array(preview.data)],{type:preview.type}));
             this.attachmentTexture=global.PIXI.Texture.fromCanvas(canvas);
             this.attachmentSprite=new global.PIXI.Sprite(this.attachmentTexture);this.attachmentSprite.position.set(320,155);
+            this.attachmentFullscreen=false;
             this.view.stage.addChildAt(this.attachmentSprite,0);
             function draw(){
                 if(self.attachmentElement!==element)return;
@@ -407,12 +416,50 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                 self.attachmentTexture.baseTexture.update();
             }
             element.onerror=function(){if(self.attachmentElement===element){self.attachmentStatus='This media format cannot be displayed';self.render();}};
-            if(video){element.loop=true;element.autoplay=true;element.muted=!this.attachmentItem;element.onloadeddata=draw;this.attachmentTimer=setInterval(draw,100);element.src=this.attachmentUrl;var playing=element.play();if(playing&&playing.catch)playing.catch(function(){self.attachmentStatus='Video playback unavailable';self.render();});}
+            if(video){
+                element.loop=false;element.autoplay=true;element.muted=!this.attachmentItem;
+                function update(){if(self.attachmentElement===element){draw();player.render(self);}}
+                var probing=false;
+                function finishProbe(){
+                    if(!probing||self.attachmentElement!==element)return;
+                    probing=false;clearTimeout(self.attachmentProbeTimer);self.attachmentProbeTimer=null;
+                    try{element.currentTime=0;}catch(_){}
+                    self.playAttachment(element);update();
+                }
+                element.onloadedmetadata=function(){
+                    if(element.duration!==Infinity||player.duration(element))return;
+                    // A complete WebM recording can omit its duration in the header.
+                    // Seeking to the local blob's end lets Chromium discover it.
+                    probing=true;element.pause();
+                    try{element.currentTime=1e10;}catch(_){finishProbe();return;}
+                    self.attachmentProbeTimer=setTimeout(finishProbe,1500);
+                };
+                element.onloadeddata=update;element.ontimeupdate=update;element.onplay=update;element.onpause=update;element.onended=update;element.onseeked=function(){if(probing)finishProbe();else update();};element.ondurationchange=update;
+                this.attachmentTimer=setInterval(update,100);element.src=this.attachmentUrl;this.playAttachment(element);
+            }
             else {element.onload=draw;element.src=this.attachmentUrl;}
         }
+        playAttachment(element){
+            var self=this,playing=element.play();
+            if(playing&&playing.catch)playing.catch(function(){if(self.attachmentElement===element){self.attachmentStatus='Video playback unavailable';self.render();}});
+        }
+        toggleAttachmentPlayback(){
+            var element=this.attachmentElement;if(!element||!this.attachmentPreview||this.attachmentPreview.type.indexOf('video/')!==0)return;
+            if(element.paused||element.ended){if(element.ended)player.seek(element,0);this.playAttachment(element);}else element.pause();
+            this.render();
+        }
+        seekAttachment(ratio){if(this.attachmentElement&&this.attachmentPreview&&this.attachmentPreview.type.indexOf('video/')===0){player.seek(this.attachmentElement,ratio);this.render();}}
+        toggleAttachmentFullscreen(){
+            if(!this.attachmentSprite||!this.attachmentElement||!this.attachmentPreview||this.attachmentPreview.type.indexOf('video/')!==0)return;
+            this.attachmentFullscreen=!this.attachmentFullscreen;
+            this.attachmentSprite.position.set(this.attachmentFullscreen?0:320,this.attachmentFullscreen?0:155);
+            this.attachmentSprite.width=this.attachmentFullscreen?1280:640;this.attachmentSprite.height=this.attachmentFullscreen?720:360;
+            this.render();
+        }
         clearAttachmentDisplay(){
+            player.clear(this);this.attachmentFullscreen=false;clearTimeout(this.attachmentProbeTimer);this.attachmentProbeTimer=null;
             clearInterval(this.attachmentTimer);this.attachmentTimer=null;
-            if(this.attachmentElement){if(this.attachmentElement.pause)this.attachmentElement.pause();this.attachmentElement.src='';this.attachmentElement=null;}
+            if(this.attachmentElement){var element=this.attachmentElement;this.attachmentElement=null;element.onloadedmetadata=element.onloadeddata=element.ontimeupdate=element.onplay=element.onpause=element.onended=element.onseeked=element.ondurationchange=element.onerror=element.onload=null;if(element.pause)element.pause();element.src='';}
             if(this.attachmentUrl){URL.revokeObjectURL(this.attachmentUrl);this.attachmentUrl=null;}
             if(this.attachmentSprite){if(this.attachmentSprite.parent)this.attachmentSprite.parent.removeChild(this.attachmentSprite);this.attachmentSprite.destroy();this.attachmentTexture.destroy(true);}
             this.attachmentSprite=null;this.attachmentTexture=null;
