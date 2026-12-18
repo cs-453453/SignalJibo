@@ -4,9 +4,9 @@ Standalone Signal client for Jibo, built from the release-pinned Signal Desktop 
 
 ## Development preview
 
-Install the preview ZIP through BEacon, approve the Run programs and Background permissions, and open SignalJibo in Jibo's menu. Choose **Test chat** to send a synthetic encrypted message. **Test call** shows the touch-only incoming call screen. **Test closed call** closes the skill and verifies that the background connection can reopen it.
+Install the preview ZIP through BEacon, approve Run programs, Background, Camera, and Jibo services, and open SignalJibo in Jibo's menu. Choose **Test chat** to send a synthetic encrypted message. **Test call** shows the touch-only incoming call screen. **Test closed call** closes the skill and verifies that the background connection can reopen it.
 
-The **Link phone** button generates a real Signal linking QR. Linked accounts open Note to Self automatically when that is their only conversation. Real account linking and two-way Note to Self synchronization passed on physical Jibo with Signal Desktop v8.38.0’s dependencies. Username lookup and live messaging with other contacts still require verification. Live video answering requires the ARMv7 RingRTC media engine. Synthetic call tests do not use the camera or microphone.
+The **Link phone** button generates a real Signal linking QR. Linked accounts open Note to Self automatically when that is their only conversation. Real account linking and two-way Note to Self synchronization passed on physical Jibo with Signal Desktop v8.38.0’s dependencies. Username lookup and live messaging with other contacts still require verification. Photo and video attachment upload, authenticated download, and playback passed on physical Jibo using generated test media. Live audio and video calls require the ARMv7 RingRTC media engine. Synthetic call tests do not use the camera or microphone.
 
 The hourly GitHub Actions workflow tracks published Signal Desktop releases, tests the matching libsignal and RingRTC versions, and prepares a Jibo development ZIP. See the [SignalJibo port and upstream build status](docs/SIGNALJIBO.md).
 

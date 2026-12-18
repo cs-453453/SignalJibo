@@ -1,6 +1,6 @@
 {
   "name": "SignalJibo",
-  "version": "0.1.14",
+  "version": "0.1.17",
   "supported": "3.2.0",
   "type": "skill",
   "permissions": [
