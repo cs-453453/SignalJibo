@@ -23,6 +23,15 @@ def build(ringrtc, zig, scratch):
     shutil.copy2(webrtc, obj / "libwebrtc.a")
     subprocess.run(["python3", str(ROOT / "tools/stage-ringrtc-media.py"), "--ringrtc", str(ringrtc)], check=True)
 
+    # BEam's media input/output uses ALSA. Cubeb's lazy ALSA backend avoids
+    # requiring a PulseAudio daemon or a newer shared PulseAudio library.
+    config = ringrtc / ".cargo/config.toml"
+    text = config.read_text()
+    requirement = 'LIBCUBEB_SYS_REQUIRE_PULSE = "1"'
+    if text.count(requirement) != 1:
+        raise ValueError("Unexpected RingRTC audio backend configuration")
+    config.write_text(text.replace(requirement, ''))
+
     # The upstream Linux linker uses libstdc++. Match Zig's bundled libc++ when
     # targeting Jibo so the final executable is constrained to glibc 2.17.
     source = ringrtc / "src/rust/build.rs"
@@ -40,10 +49,16 @@ def build(ringrtc, zig, scratch):
         raise ValueError("The ARMv7 WebRTC sysroot is unavailable")
     includes=scratch/"media-include"
     includes.mkdir(exist_ok=True)
-    for package in ("alsa","pulse"):
-        headers=sysroot/"usr/include"/package
-        if headers.is_dir() and not (includes/package).exists():
-            (includes/package).symlink_to(headers,target_is_directory=True)
+    alsa=sysroot/"usr/include/alsa"
+    if not alsa.is_dir():
+        alsa=Path("/usr/include/alsa")
+    if not (alsa/"asoundlib.h").is_file():
+        raise ValueError("ALSA development headers are required")
+    if not (includes/"alsa").exists():
+        (includes/"alsa").symlink_to(alsa,target_is_directory=True)
+    # Cubeb loads libasound.so.2 at runtime. Do not link newer sysroot audio libraries.
+    pkg_config=scratch/"pkgconfig"
+    pkg_config.mkdir(exist_ok=True)
     toolchain=scratch/"arm-toolchain.cmake"
     toolchain.write_text("\n".join([
         "set(CMAKE_SYSTEM_NAME Linux)", "set(CMAKE_SYSTEM_PROCESSOR armv7)",
@@ -60,8 +75,10 @@ def build(ringrtc, zig, scratch):
         f"CARGO_TARGET_{suffix.upper()}_LINKER":str(scratch/"arm-cxx"),
         "PKG_CONFIG_ALLOW_CROSS":"1",
         "PKG_CONFIG_SYSROOT_DIR":str(sysroot),
-        "PKG_CONFIG_LIBDIR":":".join(str(sysroot/d) for d in
-            ("usr/lib/arm-linux-gnueabihf/pkgconfig","usr/share/pkgconfig")),
+        "PKG_CONFIG_LIBDIR":str(pkg_config),
+        "PKG_CONFIG_PATH":"",
+        f"CFLAGS_{suffix}":f"-I{includes}",
+        f"CXXFLAGS_{suffix}":f"-I{includes}",
         "OUTPUT_DIR":str(ringrtc/"out"),
         "ZIG_GLOBAL_CACHE_DIR":str(scratch/"zig-cache"),
         "ZIG_LOCAL_CACHE_DIR":str(scratch/"zig-local-cache"),

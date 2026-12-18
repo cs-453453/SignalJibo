@@ -14,7 +14,7 @@ def write_wrapper(path, zig, tool):
     lines = ['#!/bin/bash', 'set -eu']
     if tool in ('cc', 'c++'):
         lines += ['args=()', 'for arg in "$@"; do',
-                  '  case "$arg" in --target=armv7-unknown-linux-gnueabihf) ;; *) args+=("$arg");; esac',
+                  '  case "$arg" in --target=*) ;; *) args+=("$arg");; esac',
                   'done', f'exec {shlex.quote(str(zig))} {tool} -target arm-linux-gnueabihf.2.17 -mcpu=cortex_a15 "${{args[@]}}"']
     else:
         arguments = "ar --format=gnu" if tool == "ar" else tool
