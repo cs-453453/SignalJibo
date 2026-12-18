@@ -214,3 +214,15 @@ test('voice-only calls never request a video camera and cannot call Note to Self
     assert.equal(skill.view.getComponentById('videoStatus').text,'Voice call');
     skill.close();
 });
+
+test('conversation history pages preserve message order and older attachments', () => {
+    const {skill,checks,chats}=setup();skill.open();checks[0].done('passed');skill.startChat(false);
+    const chat=chats[0];chat.event({event:'history',contacts:{alex:'Alex'},messages:Array.from({length:7},(_,i)=>({peer:'alex',body:'Message '+i,timestamp:i+1,outgoing:i%2===0}))});
+    assert.match(skill.view.getComponentById('chLine0').text,/Message 2/);
+    skill.view.getComponentById('chHistoryOlder').action.data.callback();
+    assert.match(skill.view.getComponentById('chLine0').text,/Message 0/);
+    assert.match(skill.view.getComponentById('chLine1').text,/Message 1/);
+    skill.view.getComponentById('chHistoryNewer').action.data.callback();
+    assert.match(skill.view.getComponentById('chLine4').text,/Message 6/);
+    skill.close();
+});

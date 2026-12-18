@@ -12,7 +12,7 @@ STORE = ROOT / 'signaljibo-store'
 MAX_ZIP, MAX_EXPANDED, MAX_ENTRIES = 32 * 1024 * 1024, 64 * 1024 * 1024, 1024
 
 
-def package(binary, output, provenance, media=None, release_version=None):
+def package(binary, output, provenance, media=None, release_version=None, media_license=None):
     manifest = json.loads((STORE / 'manifest.json').read_text())
     metadata = json.loads((SKILL / 'package.json').read_text())
     if metadata['version'] != manifest['version']:
@@ -34,6 +34,8 @@ def package(binary, output, provenance, media=None, release_version=None):
             raise ValueError("expected an ARM32 media executable")
         manifest["permissions"].append("microphone")
         entries["signaljibo/bin/signaljibo-media"]=media_data
+        if media_license is not None:
+            entries["signaljibo/licenses/WebRTC-LICENSE.md"]=media_license.read_bytes()
         for file in (ROOT/"media-native").rglob("*"):
             if file.is_file() and "target" not in file.parts:
                 entries[f"signaljibo/media-source/{file.relative_to(ROOT/'media-native').as_posix()}"]=file.read_bytes()
@@ -70,6 +72,7 @@ if __name__ == '__main__':
     parser.add_argument('--provenance', type=Path, required=True)
     parser.add_argument('--release-version',help='SemVer derived from the matching Signal release')
     parser.add_argument('--media', type=Path, help='Verified ARMv7 RingRTC media executable')
+    parser.add_argument('--media-license', type=Path, help='Exact WebRTC archive license notice')
     parser.add_argument('--output', type=Path, default=ROOT / 'dist/SignalJibo-dev.zip')
     args = parser.parse_args()
-    package(args.native, args.output, args.provenance, args.media, args.release_version)
+    package(args.native, args.output, args.provenance, args.media, args.release_version, args.media_license)

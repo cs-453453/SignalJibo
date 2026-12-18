@@ -194,8 +194,53 @@ jobs:
         with:
           name: ringrtc-${{ matrix.release.tag }}-host-video
           path: ${{ runner.temp }}/ringrtc-video.log
+  ringrtc-arm:
+    needs: discover
+    if: needs.discover.outputs.releases != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.discover.outputs.releases) }}
+    uses: ./.github/workflows/ringrtc-armv7.yml
+    with:
+      signal_tag: ${{ matrix.release.tag }}
+  package:
+    needs: [discover, native, ringrtc-arm]
+    if: needs.discover.outputs.releases != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.discover.outputs.releases) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: signaljibo-${{ matrix.release.tag }}-armv7-compatibility
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: signaljibo-${{ matrix.release.tag }}-armv7-media
+          path: media-dist
+      - name: Package the release-matched standalone client
+        env:
+          SIGNAL_TAG: ${{ matrix.release.tag }}
+        run: |
+          version="${SIGNAL_TAG#v}"
+          if [[ "$version" == *-* ]]; then version="$version.signaljibo-preview"; else version="$version-signaljibo-preview"; fi
+          jq --arg ringrtcCommit "$(cat media-dist/ringrtc-commit.txt)" --arg webrtcCommit "$(cat media-dist/webrtc-commit.txt)" \
+            '. + {ringrtcCommit:$ringrtcCommit,webrtcCommit:$webrtcCommit}' dist/upstream.json > dist/upstream.tmp
+          mv dist/upstream.tmp dist/upstream.json
+          python3 tools/package-signaljibo.py --native dist/signaljibo-native --provenance dist/upstream.json --media media-dist/signaljibo-media --media-license media-dist/LICENSE.md --release-version "$version"
+          cp media-dist/media-versions.txt dist/
+          cp media-dist/LICENSE.md dist/webrtc-LICENSE.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signaljibo-${{ matrix.release.tag }}-standalone-preview
+          path: dist/
+          if-no-files-found: error
   publish-preview:
-    needs: [discover, native, ringrtc, ringrtc-video]
+    needs: [discover, package, ringrtc, ringrtc-video]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.discover.outputs.releases != '[]'
     permissions:
       contents: write
@@ -208,7 +253,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: signaljibo-${{ matrix.release.tag }}-armv7-compatibility
+          name: signaljibo-${{ matrix.release.tag }}-standalone-preview
           path: dist
       - name: Publish development preview for upstream release
         env:
@@ -220,7 +265,7 @@ jobs:
           echo "Source release: https://github.com/signalapp/Signal-Desktop/releases/tag/$UPSTREAM_TAG" > release-notes.md
           cat >> release-notes.md <<'NOTES'
 
-          Standalone ARMv7 development preview for Jibo. Native provisioning, synthetic encrypted messaging, synthetic call offers, and face-UI compatibility tests passed. Upstream RingRTC signaling tests ran with simulated media, and native WebRTC transferred generated video frames on the CI host. The v8.38.0 baseline also passed physical Jibo account linking and two-way Note to Self messaging. Live messaging with other contacts and physical video calls require further verification.
+          Standalone ARMv7 development preview for Jibo. Native provisioning, synthetic encrypted messaging, synthetic call offers, and face-UI compatibility tests passed. Upstream RingRTC signaling tests ran with simulated media, and native WebRTC transferred generated video frames on the CI host. The v8.38.0 baseline also passed physical Jibo account linking and two-way Note to Self messaging. The package includes the audited ARMv7 RingRTC media adapter. Live messaging with other contacts and physical call interoperability require further verification.
 
           Named source commits are recorded in upstream.json. This preview is a pre-release for testing only.
           NOTES
@@ -228,9 +273,9 @@ jobs:
             if [[ $(cat existing-release.json) != true ]]; then
               echo "Development preview already published"; exit 0
             fi
-            gh release upload "$release_tag" dist/SignalJibo-dev.zip dist/upstream.json dist/compatibility.json dist/network.json dist/synthetic-chat.jsonl dist/synthetic-call.jsonl --clobber
+            gh release upload "$release_tag" dist/SignalJibo-dev.zip dist/upstream.json dist/compatibility.json dist/network.json dist/synthetic-chat.jsonl dist/synthetic-call.jsonl dist/media-versions.txt dist/webrtc-LICENSE.md --clobber
           else
-            gh release create "$release_tag" dist/SignalJibo-dev.zip dist/upstream.json dist/compatibility.json dist/network.json dist/synthetic-chat.jsonl dist/synthetic-call.jsonl \
+            gh release create "$release_tag" dist/SignalJibo-dev.zip dist/upstream.json dist/compatibility.json dist/network.json dist/synthetic-chat.jsonl dist/synthetic-call.jsonl dist/media-versions.txt dist/webrtc-LICENSE.md \
               --draft --prerelease --target "$GITHUB_SHA" --title "SignalJibo $UPSTREAM_TAG development preview" --notes-file release-notes.md
           fi
           gh release edit "$release_tag" --draft=false --prerelease --latest=false

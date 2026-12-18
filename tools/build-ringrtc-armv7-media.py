@@ -33,6 +33,32 @@ def build(ringrtc, zig, scratch):
         raise ValueError("Unexpected RingRTC audio backend configuration")
     config.write_text(text.replace(requirement, ''))
 
+    # BEam's ALSA "default" PCM is for recording and MediaOut is for
+    # playback. Cubeb's ALSA enumeration probes the default playback PCM,
+    # which Jibo lacks, so select those named devices explicitly.
+    audio = ringrtc / "src/rust/src/webrtc/audio_device_module.rs"
+    marker = "    fn preferred_devid_for(&mut self, device_type: DeviceType) -> Option<DeviceId> {"
+    content = audio.read_text()
+    if content.count(marker) != 1:
+        raise ValueError("Unexpected RingRTC audio device selection")
+    content = content.replace(marker, marker + """
+        if self.ctx.backend_id() == "alsa" {
+            return Some(match device_type {
+                DeviceType::Input => c"default".as_ptr().cast(),
+                DeviceType::Output => c"MediaOut".as_ptr().cast(),
+            });
+        }
+""", 1)
+    content = content.replace('Context::init(Some(ADM_CONTEXT), None)', 'Context::init(Some(ADM_CONTEXT), Some(c"alsa"))', 1)
+    # Cubeb ALSA does not implement hot-plug device notifications. Jibo's
+    # explicitly named devices are fixed, so this backend needs no callbacks.
+    for method in ("register_device_collection_changed", "deregister_device_collection_changed"):
+        marker = f"    fn {method}(\n        &mut self,\n        device_type: DeviceType,\n    ) -> anyhow::Result<()> {{"
+        if content.count(marker) != 1:
+            raise ValueError("Unexpected RingRTC audio notifications")
+        content = content.replace(marker, marker + '\n        if self.ctx.backend_id() == "alsa" { return Ok(()); }', 1)
+    audio.write_text(content)
+
     # Signal's WebRTC archive includes Chromium's own libc++ and libc++abi.
     # Use its ABI namespace for the small cubeb C++ layer and link it exactly
     # once, without Zig's competing libc++ runtime.

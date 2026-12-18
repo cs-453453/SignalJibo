@@ -7,6 +7,12 @@ on:
       - 'tools/build-ringrtc-armv7-webrtc.sh'
       - 'tools/build-ringrtc-armv7-media.py'
       - 'media-native/**'
+  workflow_call:
+    inputs:
+      signal_tag:
+        description: Exact released Signal Desktop tag
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       signal_tag:
@@ -74,7 +80,7 @@ jobs:
           grep -m1 -E 'Machine: +ARM' "$RUNNER_TEMP/webrtc-elf.txt"
       - uses: actions/upload-artifact@v4
         with:
-          name: experimental-webrtc-armv7
+          name: webrtc-${{ inputs.signal_tag || 'v8.38.0' }}-armv7
           path: |
             upstream-ringrtc/out/signaljibo-armv7/
             ${{ runner.temp }}/webrtc-elf.txt
@@ -92,9 +98,15 @@ jobs:
           if not versions or max(versions) > (2,17):
               raise SystemExit(f"Media helper requires unsupported glibc: {max(versions,default=None)}")
           PY2
+      - name: Stage audited ARM media and exact upstream provenance
+        run: |
+          mkdir -p media-dist
+          cp upstream-ringrtc/target/armv7-unknown-linux-gnueabihf/release/signaljibo-media media-dist/
+          cp "$RUNNER_TEMP/media-versions.txt" media-dist/
+          cp upstream-ringrtc/out/signaljibo-armv7/{webrtc-commit.txt,LICENSE.md} media-dist/
+          git -C upstream-ringrtc rev-parse HEAD > media-dist/ringrtc-commit.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: experimental-signaljibo-media-armv7
-          path: |
-            upstream-ringrtc/target/armv7-unknown-linux-gnueabihf/release/signaljibo-media
-            ${{ runner.temp }}/media-versions.txt
+          name: signaljibo-${{ inputs.signal_tag || 'v8.38.0' }}-armv7-media
+          path: media-dist/
+          if-no-files-found: error

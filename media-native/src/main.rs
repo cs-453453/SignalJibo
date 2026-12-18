@@ -214,7 +214,13 @@ impl Engine {
         let mut factory = PeerConnectionFactory::new(&AudioConfig::default(), false, "", None)?;
         // This process is started only after the UI grants permission for an
         // actual call. The host-only generated-video test disables audio in a disposable checkout.
-        ringrtc::bin::utils::audio::set_default_audio_devices(&mut factory)?;
+        if cfg!(target_os = "linux") && cfg!(target_arch = "arm") {
+            if factory.audio_backend().as_deref() != Some("alsa") {
+                bail!("Jibo ALSA audio device initialization failed");
+            }
+        } else {
+            ringrtc::bin::utils::audio::set_default_audio_devices(&mut factory)?;
+        }
         let audio = factory.create_outgoing_audio_track()?;
         let source = factory.create_outgoing_video_source()?;
         let video = factory.create_outgoing_video_track(&source)?;
@@ -404,6 +410,11 @@ impl Engine {
         Ok(())
     }
     fn state(&mut self, peer: String, id: CallId, state: CallState) -> Value {
+        let reason = match &state {
+            CallState::Ended(reason, _) => Some(format!("{reason:?}")),
+            CallState::Rejected(reason) => Some(format!("{reason:?}")),
+            _ => None,
+        };
         let name = match &state {
             CallState::Incoming(_) | CallState::Outgoing(_) => {
                 let config = CallConfig {
@@ -423,7 +434,7 @@ impl Engine {
             CallState::Ringing => "ringing",
             CallState::Ended(_, _) | CallState::Rejected(_) | CallState::Concluded => "ended",
         };
-        json!({"event":"state","peer":peer,"id":id.as_u64().to_string(),"state":name})
+        json!({"event":"state","peer":peer,"id":id.as_u64().to_string(),"state":name,"reason":reason})
     }
 }
 fn output(value: &Value) -> Result<()> {
