@@ -3,7 +3,7 @@
 // Native BEam text-chat view. A synthetic session is always labelled as such.
 var bubbles=require('./bubbles');
 var KEYS = ['1234567890','qwertyuiop','asdfghjkl-','zxcvbnm:.?'];
-var NAMES = ['chTitle','chNotice','chPeer','chDraft','chBack','chNew','chSync','chSyncLabel','chCompose','chOlder','chNewer','chHistoryOlder','chHistoryOlderLabel','chHistoryNewer','chHistoryNewerLabel','chPage','chBackLabel','chPhoto','chPhotoLabel','chClip','chClipLabel','chVoiceCall','chVoiceCallLabel','chVideoCall','chVideoCallLabel','chBackground','chBackgroundLabel','chTestCall','chTestCallLabel','chNewLabel','chComposeLabel','chOlderLabel','chNewerLabel'];
+var NAMES = ['chTitle','chNotice','chPeer','chDraft','chBack','chNew','chSearch','chSearchLabel','chSync','chSyncLabel','chCompose','chOlder','chNewer','chHistoryOlder','chHistoryOlderLabel','chHistoryNewer','chHistoryNewerLabel','chPage','chBackLabel','chPhoto','chPhotoLabel','chClip','chClipLabel','chVoiceCall','chVoiceCallLabel','chVideoCall','chVideoCallLabel','chBackground','chBackgroundLabel','chTestCall','chTestCallLabel','chNewLabel','chComposeLabel','chOlderLabel','chNewerLabel'];
 for(var i=0;i<4;i++){NAMES.push('chContact'+i,'chContactLabel'+i);}
 for(var i=0;i<5;i++){NAMES.push('chLine'+i,'chItem'+i);}
 var KEY_NAMES=['keyTitle','keyText','keyDone','keyCancel','keyErase','keySpace','keyShift','keyDoneLabel','keyCancelLabel','keyEraseLabel','keySpaceLabel','keyShiftLabel'];
@@ -34,7 +34,8 @@ module.exports={
         touch('chBackground','Test closed call',35,445,365,60,function(){self.testBackgroundCall();},'#25F2FB');
         touch('chTestCall','Test call',35,620,270,70,function(){self.testCall();},'#25F2FB');
         touch('chSync','Sync contacts',35,102,365,45,function(){if(self.chatSession&&self.chatSession.syncContacts)self.chatSession.syncContacts();},'#25F2FB');
-        touch('chNew','New chat',35,620,270,70,function(){self.beginKeyboard('peer');},'#25F2FB');
+        touch('chNew','New chat',35,620,165,70,function(){self.beginKeyboard('peer');},'#25F2FB');
+        touch('chSearch','Search',205,620,185,70,function(){if(self.searchQuery)self.clearSearch();else self.beginKeyboard('search');},'#25F2FB');
         touch('chCompose','Write message',435,620,340,70,function(){self.beginKeyboard('body');},'#25F2FB');
         touch('chPhoto','Photo',775,620,115,70,function(){self.captureAttachment(false);},'#25F2FB');
         touch('chClip','Clip',890,620,115,70,function(){self.captureAttachment(true);},'#25F2FB');
@@ -52,14 +53,14 @@ module.exports={
         var view=self.view;
         function set(id,value){label(view.getComponentById(id),value);}
         if(self.state==='keyboard'){
-            set('keyTitle',self.keyboardMode==='peer'?'Signal username or ID':self.keyboardMode==='edit'?'Edit message':self.keyboardMode==='reply'?'Reply to message':'Write a message');
+            set('keyTitle',self.keyboardMode==='search'?'Search messages or contacts':self.keyboardMode==='peer'?'Signal username or ID':self.keyboardMode==='edit'?'Edit message':self.keyboardMode==='reply'?'Reply to message':'Write a message');
             set('keyText',cut(self.draft,85)||'Tap keys to type');
-            set('keyDoneLabel',self.keyboardMode==='peer'?'Open':self.keyboardMode==='edit'?'Save':'Send');
+            set('keyDoneLabel',self.keyboardMode==='search'?'Search':self.keyboardMode==='peer'?'Open':self.keyboardMode==='edit'?'Save':'Send');
             for(var r=0;r<4;r++)for(var c=0;c<10;c++)set('keyLabel'+r+c,self.upper?(KEYS[r].charAt(c)==='-'?'_':KEYS[r].charAt(c).toUpperCase()):KEYS[r].charAt(c));
             return;
         }
         set('chTitle',self.demo?'Test messages':'Signal messages');
-        set('chNotice',self.chatNotice||(self.demo?'Synthetic account • no live messages':'Encrypted direct messages'));
+        set('chNotice',self.chatNotice||(self.demo?'Synthetic account • no live messages':'Encrypted messages'));
         var peers=self.peers(), start=self.contactPage*4;
         var blocked=self.blocked&&self.blocked.indexOf(self.peer)>=0;
         var isGroup=!!self.peer&&self.peer.indexOf("group:")===0;
@@ -69,9 +70,10 @@ module.exports={
         self.show('chTestCall',self.demo);self.show('chTestCallLabel',self.demo);
         self.show('chSync',!self.demo);self.show('chSyncLabel',!self.demo);
         self.show('chNew',!self.demo);self.show('chNewLabel',!self.demo);
+        self.show('chSearch',!self.demo);self.show('chSearchLabel',!self.demo);set('chSearchLabel',self.searchQuery?'Clear':'Search');
         for(var i=0;i<4;i++){var peer=peers[start+i];self.show('chContact'+i,!!peer);set('chContactLabel'+i,peer?((peer===self.peer?'› ':'')+name(peer,self)):' ');}
         if(self.demo){self.show('chOlder',false);self.show('chOlderLabel',false);self.show('chNewer',false);self.show('chNewerLabel',false);}
-        set('chPage',self.demo?' ':peers.length?String(start+1)+'–'+Math.min(start+4,peers.length)+' of '+peers.length:'No conversations');
+        set('chPage',self.demo?' ':peers.length?String(start+1)+'–'+Math.min(start+4,peers.length)+' of '+peers.length:(self.searchQuery?'No matches':'No conversations'));
         set('chPeer',self.peer?name(self.peer,self):'Choose a conversation');
         var visible=items(self),total=messages(self).length;
         var canCompose=!!self.peer&&!blocked;

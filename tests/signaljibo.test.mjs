@@ -245,3 +245,18 @@ test('message bubbles open details and actions require a deliberate touch', () =
     assert.deepEqual(chat.actions[1],{peer:'alex',timestamp:time,outgoing:true,action:'reply',body:'hi'});
     skill.close();
 });
+
+test('chat search finds contacts and older message text then opens the matching page', () => {
+    const {skill,checks,chats}=setup();skill.open();checks[0].done('passed');skill.startChat(false);
+    const chat=chats[0];chat.event({event:'history',contacts:{alex:'Alex',sam:'Sam'},messages:Array.from({length:7},(_,i)=>({peer:'alex',body:i===0?'Earlier appointment':'Message '+i,timestamp:i+1,outgoing:true}))});
+    skill.view.getComponentById('chSearch').action.data.callback();
+    for(const character of 'appointment')skill.typeKey(character);
+    skill.finishKeyboard();assert.deepEqual(skill.peers(),['alex']);
+    skill.selectPeer(0);assert.equal(skill.messagePage,1);
+    assert.match(skill.view.getComponentById('chLine0').text,/Earlier appointment/);
+    skill.view.getComponentById('chSearch').action.data.callback();
+    assert.deepEqual(skill.peers(),['alex','sam']);
+    skill.beginKeyboard('search');for(const character of 'sam')skill.typeKey(character);
+    skill.finishKeyboard();assert.deepEqual(skill.peers(),['sam']);
+    skill.close();
+});

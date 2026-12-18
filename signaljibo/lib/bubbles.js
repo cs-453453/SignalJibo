@@ -41,7 +41,7 @@ function status(item){
 }
 function paint(canvas,items,canCompose){
     var ctx=canvas.getContext('2d');ctx.clearRect(0,0,WIDTH,HEIGHT);
-    ctx.fillStyle='#151923';ctx.fillRect(0,0,WIDTH,408);
+    ctx.fillStyle='#F5F7FB';rounded(ctx,0,0,WIDTH,408,18);ctx.fill();
     items.forEach(function(item,index){
         if(!item)return;
         var hasMedia=item.attachments&&item.attachments.length;
@@ -53,11 +53,16 @@ function paint(canvas,items,canCompose){
         var w=Math.max(76,Math.min(MAX_BUBBLE,Math.ceil(measured)+40));
         var h=wrapped.length===1?43:62;
         var x=item.outgoing?WIDTH-w-18:18,y=index*ROW+4;
-        ctx.fillStyle=item.outgoing?'#2C6BED':'#383E49';rounded(ctx,x,y,w,h,20);ctx.fill();
+        ctx.fillStyle=item.outgoing?'#2465D9':'#E1E5EB';rounded(ctx,x,y,w,h,20);ctx.fill();
+        var edge=item.outgoing?x+w:x;
+        var direction=item.outgoing?1:-1;
+        ctx.beginPath();ctx.moveTo(edge-direction*12,y+h-17);
+        ctx.quadraticCurveTo(edge-direction*4,y+h-3,edge+direction*5,y+h+2);
+        ctx.quadraticCurveTo(edge-direction*8,y+h+1,edge-direction*16,y+h-5);ctx.closePath();ctx.fill();
         ctx.fillStyle='#FFFFFF';ctx.textAlign='left';ctx.textBaseline='middle';
-        wrapped.forEach(function(line,i){ctx.fillStyle=item.quote&&i===0?'#CDD7ED':'#FFFFFF';ctx.fillText(line,x+20,y+(wrapped.length===1?22:18+i*26));});
+        wrapped.forEach(function(line,i){ctx.fillStyle=item.outgoing?(item.quote&&i===0?'#DAE7FF':'#FFFFFF'):(item.quote&&i===0?'#526276':'#172234');ctx.fillText(line,x+20,y+(wrapped.length===1?22:18+i*26));});
         var footer=[time(item),item.outgoing?status(item):'',item.edited?'Edited':'',item.reactions&&item.reactions.slice(0,4).join(' ')].filter(Boolean).join(' · ');
-        if(footer){ctx.font='17px "Proxima Nova Soft", Arial, sans-serif';ctx.fillStyle='#AAB4C2';ctx.textAlign=item.outgoing?'right':'left';ctx.fillText(footer,item.outgoing?WIDTH-22:22,y+h+10);}
+        if(footer){ctx.font='17px "Proxima Nova Soft", Arial, sans-serif';ctx.fillStyle='#536479';ctx.textAlign=item.outgoing?'right':'left';ctx.fillText(footer,item.outgoing?WIDTH-22:22,y+h+10);}
     });
     if(canCompose){ctx.strokeStyle='#596674';ctx.lineWidth=2;rounded(ctx,15,435,340,64,28);ctx.stroke();}
 }
