@@ -6,6 +6,7 @@ var path = require('path');
 var qrFactory = require('../vendor/qrcode');
 var chatView = require('./chat-view');
 var messageView = require('./message-view');
+var forwardView = require('./forward-view');
 var CallTone = require('./call-tone');
 var attachments = require('./attachments');
 var player = require('./video-player');
@@ -42,7 +43,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             this.qr = null;
             this.qrSprite = null;
             this.qrTexture = null;
-            this.history = []; this.contacts={}; this.blocked=[]; this.peer = null; this.contactPage = 0; this.searchQuery=''; this.messagePage=0; this.messageTarget=null;this.detailPage=0;this.confirmDelete=false; this.chatNotice = ''; this.chatSession = null; this.draft = ''; this.demo = false; this.upper = false; this.canTestBackground=!!backgroundTest;
+            this.history = []; this.contacts={}; this.blocked=[]; this.peer = null; this.contactPage = 0; this.searchQuery=''; this.typingEnabled=false;this.typingPeers={};this.typingTimer=null;this.outgoingTyping=null;this.typingIdle=null;this.messagePage=0; this.messageTarget=null;this.detailPage=0;this.confirmDelete=false; this.chatNotice = ''; this.chatSession = null; this.draft = ''; this.demo = false; this.upper = false; this.canTestBackground=!!backgroundTest;
             this.incoming = null; this.callTimer = null;
             this.mediaAvailable=!!(media&&media.available());this.mediaSession=null;this.mediaReady=false;this.pendingSignals=[];this.mediaPending=null;this.mediaStatus='';this.mediaVideo=true;this.mediaConnected=false;this.micEnabled=true;this.cameraEnabled=true;this.ownPeer=null;this.videoCanvas=null;this.videoTexture=null;this.videoSprite=null;
             this.canRecordVideo=attachments.supportedVideo();this.attachmentJob=null;this.attachmentPreview=null;this.attachmentUrl=null;this.attachmentSprite=null;this.attachmentTexture=null;this.attachmentElement=null;this.attachmentTimer=null;this.attachmentItem=null;this.attachmentIndex=0;this.attachmentFullscreen=false;
@@ -108,7 +109,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                     label('attachmentBackText','Back',162,595,36,220,'#FFFFFF'),
                     label('attachmentNextText','Next attachment',640,680,32,400,'#25F2FB'),
                     {type:'Button',id:'attachmentNext',assets:[],position:{x:440,y:625},hitArea:{x:0,y:0,width:400,height:90},action:{type:views.ActionData.CALLBACK,data:{callback:function(){if(self.active())self.nextAttachment();}}}}]};
-            config.componentConfigs=config.componentConfigs.concat(chatView.components(views,self,label,button,ownIcon),messageView.components(views,self,label),player.components(views,self,label));
+            config.componentConfigs=config.componentConfigs.concat(chatView.components(views,self,label,button,ownIcon),messageView.components(views,self,label),forwardView.components(views,self,label),player.components(views,self,label));
             return config;
         }
         open() {
@@ -133,7 +134,8 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             var isCall=this.state==='ringing';
             var isMedia=this.state==='video';
             var isAttachment=this.state==='attachment';
-            var isMessage=this.state==='message';
+            var isMessage=this.state==='message',isForward=this.state==='forward';
+            forwardView.names.forEach(function(id){self.show(id,isForward);});
             messageView.names.forEach(function(id){self.show(id,isMessage);});
             ATTACHMENT_COMPONENTS.forEach(function(id){self.show(id,isAttachment);});
             var isPlayer=isAttachment&&this.attachmentPreview&&this.attachmentPreview.type.indexOf('video/')===0&&this.attachmentElement;
@@ -143,10 +145,11 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             CALL_COMPONENTS.forEach(function(id){self.show(id,isCall);});
             chatView.names.forEach(function(id){self.show(id,self.state==='chat');});
             chatView.keys.forEach(function(id){self.show(id,self.state==='keyboard');});
-            if(isChat||isCall||isMedia||isAttachment||isMessage){
+            if(isChat||isCall||isMedia||isAttachment||isMessage||isForward){
                 ['title','status','detail','back','backText','retry','retryText','link','linkText','testChat','testChatLabel','qrTitle','qrStep1','qrStep2','qrStep3','qrHint','qrCancel','qrCancelText'].forEach(function(id){self.show(id,false);});
                 self.clearQr();
-                if(isMessage){messageView.render(self);}
+                if(isForward){forwardView.render(self);}
+                else if(isMessage){messageView.render(self);}
                 else if(isAttachment){
                     this.view.getComponentById('attachmentTitle').text=this.attachmentPreview?'Attachment preview':'Attachment';
                     this.view.getComponentById('attachmentHint').text=this.attachmentStatus||' ';
@@ -233,9 +236,10 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
         back() {
             if(this.state==='ringing'||this.state==='video')return;
             if(this.state==='attachment'){this.cancelAttachment();return;}
+            if(this.state==='forward'){this.forwardPeer=null;this.state='message';this.render();return;}
             if(this.state==='message'){if(this.confirmDelete){this.confirmDelete=false;this.render();return;}this.messageTarget=null;this.state='chat';this.render();return;}
-            if(this.state==='keyboard'){this.state=this.keyboardMode==='reply'||this.keyboardMode==='edit'?'message':'chat';this.render();return;}
-            if(this.state==='chat'){this.cancelCurrent();if(this.chatSession)this.chatSession.close();this.chatSession=null;this.state=this.demo?'passed':'linked';this.render();return;}
+            if(this.state==='keyboard'){this.stopTyping();this.state=this.keyboardMode==='reply'||this.keyboardMode==='edit'?'message':'chat';this.render();return;}
+            if(this.state==='chat'){this.stopTyping();this.clearTypingPeers();this.cancelCurrent();if(this.chatSession)this.chatSession.close();this.chatSession=null;this.state=this.demo?'passed':'linked';this.render();return;}
             if (QR_STATES.indexOf(this.state) >= 0 || this.state === 'linkNotice' || this.state === 'linkFailed') {
                 this.cancelCurrent(); this.state = 'passed'; this.render(); return;
             }
@@ -300,16 +304,17 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
         }
         startChat(demo, backgroundDemo) {
             if(!chat)return;
-            this.cancelCurrent();if(this.chatSession)this.chatSession.close();
+            this.stopTyping();this.clearTypingPeers();this.cancelCurrent();if(this.chatSession)this.chatSession.close();
             var self=this,generation=this.generation;
             this.clearIncoming();this.stopMedia();this.pendingSignals=[];this.demo=demo;this.ownPeer=null;this.history=[];this.contacts={};this.blocked=[];this.peer=null;this.contactPage=0;this.searchQuery='';this.messagePage=0;this.state='chat';this.chatNotice='Connecting…';this.render();
             var receive=function(message){
                 if(self.generation!==generation||!self.view)return;
                 if(message.event==='connected'){self.chatNotice='';self.ownPeer=message.self||null;}
                 else if(message.event==='history'){
-                    self.history=Array.isArray(message.messages)?message.messages:[];self.contacts=message.contacts||{};self.blocked=message.blocked||[];if(self.chatNotice==='Sending…'||self.chatNotice==='Sending attachment…')self.chatNotice='';
+                    self.history=Array.isArray(message.messages)?message.messages:[];self.contacts=message.contacts||{};self.blocked=message.blocked||[];self.typingEnabled=message.typingEnabled===true;if(!self.typingEnabled){self.stopTyping();self.clearTypingPeers();}if(self.chatNotice==='Sending…'||self.chatNotice==='Sending attachment…')self.chatNotice='';
                     if(!self.peer&&self.history.length)self.peer=self.history[self.history.length-1].peer;else if(!self.peer){var peers=Object.keys(self.contacts);if(peers.length===1)self.peer=peers[0];}
-                }else if(message.event==='contactSync'){self.chatNotice=message.state==='complete'?'Contacts synchronized':'Waiting for contacts from your phone…';}
+                }else if(message.event==='typing'){self.receiveTyping(message);}
+                else if(message.event==='contactSync'){self.chatNotice=message.state==='complete'?'Contacts synchronized':'Waiting for contacts from your phone…';}
                 else if(message.event==='resolved'){self.peer=message.peer;self.messagePage=0;self.contacts[message.peer]=message.username;self.chatNotice='';}
                 else if(message.event==='attachment'){try{var data=attachments.open(message.file);if(self.state==='attachment'&&self.attachmentItem&&message.peer===self.attachmentItem.peer&&message.timestamp===self.attachmentItem.timestamp&&message.index===self.attachmentIndex){self.attachmentPreview={data:data,type:message.type};self.attachmentStatus='';self.displayAttachment();}}catch(_){self.attachmentStatus='Could not open attachment';}}
                 else if(message.event==='error'){if(self.state==='attachment')self.attachmentStatus=String(message.message||'Attachment failed');self.chatNotice=String(message.message||'Message error').slice(0,84);if(self.state==='video'&&!self.mediaSession)self.endMedia(self.chatNotice);}
@@ -321,7 +326,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                 }else if(message.event==='mediaSetup'&&self.mediaPending){self.launchMedia(message);}
                 else if(message.event==='signalResult'&&self.mediaSession){self.mediaSession.send(message);}
                 else if(message.event==='call') {
-                    if(message.state==='ringing'){if(self.state==='attachment')self.cancelAttachment();self.ring(message);}
+                    if(message.state==='ringing'){self.stopTyping();if(self.state==='attachment')self.cancelAttachment();self.ring(message);}
                     else if(self.incoming&&self.incoming.id===message.id&&self.incoming.peer===message.peer){
                         self.clearIncoming();self.state='chat';
                         self.chatNotice=message.state==='test-accepted'?'Test call answered • simulated media':'Call ended';
@@ -370,6 +375,17 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             if(this.demo||!this.messageTarget||!this.chatSession||!this.chatSession.messageAction)return;
             this.chatSession.messageAction(Object.assign({},this.messageTarget,{action:action},extra||{}));
             this.messageTarget=null;this.confirmDelete=false;this.state='chat';this.chatNotice='Sending…';this.render();
+        }
+        beginForward(){
+            var item=this.selectedMessage();if(!item||item.deleted||this.demo||!this.chatSession||(item.attachments&&item.attachments.length))return;
+            this.forwardPeer=null;this.forwardPage=0;this.state='forward';this.render();
+        }
+        chooseForwardPeer(index){if(this.state==='forward'){this.forwardPeer=forwardView.peers(this)[this.forwardPage*4+index]||null;this.render();}}
+        pageForward(direction){this.forwardPage=Math.max(0,Math.min(Math.ceil(forwardView.peers(this).length/4)-1,this.forwardPage+direction));this.render();}
+        sendForward(){
+            var item=this.selectedMessage(),peer=this.forwardPeer;
+            if(this.state!=='forward'||!item||item.deleted||!peer||!this.chatSession||forwardView.peers(this).indexOf(peer)<0)return;
+            this.chatSession.send(peer,item.body);this.peer=peer;this.messageTarget=null;this.forwardPeer=null;this.messagePage=0;this.state='chat';this.chatNotice='Sending…';this.render();
         }
         reactToMessage(emoji){this.messageAction('reaction',{emoji:emoji});}
         deleteMessage(){
@@ -571,12 +587,34 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
         selectPeer(i){var peer=this.peers()[this.contactPage*4+i];if(peer){this.peer=peer;this.messagePage=0;var query=(this.searchQuery||'').toLowerCase();if(query){var messages=chatView.messages(this);for(var index=messages.length-1;index>=0;index--){if(String(messages[index].body||'').toLowerCase().indexOf(query)!==-1){this.messagePage=Math.floor((messages.length-1-index)/5);break;}}}if(!this.demo&&this.chatSession&&this.chatSession.markRead)this.chatSession.markRead(peer);this.render();}}
         pageMessages(direction){this.messagePage=Math.max(0,Math.min(Math.ceil(chatView.messages(this).length/5)-1,this.messagePage+direction));this.render();}
         pageContacts(direction){this.contactPage=Math.max(0,Math.min(Math.ceil(this.peers().length/4)-1,this.contactPage+direction));this.render();}
+        receiveTyping(message){
+            if(!this.typingEnabled||this.blocked.indexOf(message.peer)>=0)return;
+            if(message.started&&message.expires>Date.now())this.typingPeers[message.peer]=message.expires;else delete this.typingPeers[message.peer];
+            this.scheduleTypingExpiry();
+        }
+        scheduleTypingExpiry(){
+            clearTimeout(this.typingTimer);this.typingTimer=null;var self=this,now=Date.now();
+            Object.keys(this.typingPeers).forEach(function(peer){if(self.typingPeers[peer]<=now)delete self.typingPeers[peer];});
+            var deadlines=Object.keys(this.typingPeers).map(function(peer){return self.typingPeers[peer];});
+            if(deadlines.length)this.typingTimer=setTimeout(function(){self.scheduleTypingExpiry();self.render();},Math.max(1,Math.min.apply(null,deadlines)-now));
+        }
+        clearTypingPeers(){clearTimeout(this.typingTimer);this.typingTimer=null;this.typingPeers={};}
+        noteTyping(){
+            if(!this.typingEnabled||this.demo||this.keyboardMode!=='body'||!this.peer||this.peer===this.ownPeer||this.peer.indexOf('group:')===0||this.blocked.indexOf(this.peer)>=0||!this.chatSession||!this.chatSession.typing)return;
+            var now=Date.now();if(!this.outgoingTyping||now-this.outgoingTyping.sent>=10000){this.chatSession.typing(this.peer,true);this.outgoingTyping={peer:this.peer,sent:now};}
+            clearTimeout(this.typingIdle);var self=this;this.typingIdle=setTimeout(function(){self.stopTyping();},3000);
+        }
+        stopTyping(){
+            clearTimeout(this.typingIdle);this.typingIdle=null;
+            if(this.outgoingTyping&&this.chatSession&&this.chatSession.typing)this.chatSession.typing(this.outgoingTyping.peer,false);
+            this.outgoingTyping=null;
+        }
         clearSearch(){this.searchQuery='';this.contactPage=0;this.render();}
         beginKeyboard(mode){if(mode==='body'&&!this.peer)return;this.keyboardMode=mode;this.draft='';this.upper=false;this.state='keyboard';this.render();}
-        typeKey(key){if(this.draft.length<(this.keyboardMode==='peer'?80:2048)){this.draft+=this.upper?(key==='-'?'_':key.toUpperCase()):key;this.render();}}
-        eraseKey(){this.draft=this.draft.slice(0,-1);this.render();}
+        typeKey(key){if(this.draft.length<(this.keyboardMode==='peer'?80:2048)){this.draft+=this.upper?(key==='-'?'_':key.toUpperCase()):key;this.noteTyping();this.render();}}
+        eraseKey(){this.draft=this.draft.slice(0,-1);if(this.draft)this.noteTyping();else this.stopTyping();this.render();}
         finishKeyboard(){
-            var value=this.draft.trim();if(!value)return;
+            var value=this.draft.trim();if(!value)return;this.stopTyping();
             if(this.keyboardMode==='search'){this.searchQuery=value;this.contactPage=0;this.draft='';this.state='chat';this.render();return;}
             if(this.keyboardMode==='reply'||this.keyboardMode==='edit'){this.messageAction(this.keyboardMode,{body:value});this.draft='';return;}
             if(this.keyboardMode==='peer'){
@@ -592,7 +630,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
         }
         close(done) {
             done = done || function () {};
-            this.cancelCurrent();
+            this.stopTyping();this.clearTypingPeers();this.cancelCurrent();
             this.cancelAttachment(false);
             chatView.clear(this);
             this.clearIncoming();

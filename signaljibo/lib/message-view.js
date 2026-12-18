@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 'use strict';
 var reactions=['❤️','👍','👎','😂','😮','😢','😡'];
-var names=['msgTitle','msgHint','msgBack','msgBackLabel','msgReply','msgReplyLabel','msgEdit','msgEditLabel','msgDelete','msgDeleteLabel','msgEarlier','msgEarlierLabel','msgLater','msgLaterLabel'];
+var names=['msgTitle','msgHint','msgBack','msgBackLabel','msgReply','msgReplyLabel','msgForward','msgForwardLabel','msgEdit','msgEditLabel','msgDelete','msgDeleteLabel','msgEarlier','msgEarlierLabel','msgLater','msgLaterLabel'];
 for(var i=0;i<6;i++)names.push('msgLine'+i);
 for(i=0;i<reactions.length;i++)names.push('msgReact'+i,'msgReact'+i+'Label');
 
@@ -36,10 +36,11 @@ module.exports={
         for(i=0;i<reactions.length;i++)(function(i){
             touch('msgReact'+i,reactions[i],80+i*160,445,150,90,function(){self.reactToMessage(reactions[i]);},'#FFFFFF',44);
         })(i);
-        touch('msgBack','Back',30,580,250,100,function(){self.back();},'#BBC6CA');
-        touch('msgReply','Reply',280,580,245,100,function(){self.beginMessageAction('reply');});
-        touch('msgEdit','Edit',525,580,245,100,function(){self.beginMessageAction('edit');});
-        touch('msgDelete','Delete',770,580,470,100,function(){self.deleteMessage();},'#F8787B');
+        touch('msgBack','Back',25,580,225,100,function(){self.back();},'#BBC6CA');
+        touch('msgReply','Reply',250,580,225,100,function(){self.beginMessageAction('reply');});
+        touch('msgForward','Forward',475,580,230,100,function(){self.beginForward();});
+        touch('msgEdit','Edit',705,580,205,100,function(){self.beginMessageAction('edit');});
+        touch('msgDelete','Delete',910,580,345,100,function(){self.deleteMessage();},'#F8787B');
         return list;
     },
     render:function(self){
@@ -58,6 +59,7 @@ module.exports={
         var canAct=!!item&&!item.deleted&&!self.demo&&self.chatSession&&item.peer.indexOf("group:")!==0&&!(self.blocked||[]).includes(item.peer);
         var canEdit=canAct&&item.outgoing&&(!item.attachments||!item.attachments.length)&&Date.now()-item.timestamp<=24*60*60*1000;
         var canDelete=canAct&&item.outgoing&&Date.now()-item.timestamp<=24*60*60*1000;
+        show('msgForward',!!item&&!item.deleted&&!self.demo&&!!self.chatSession&&(!item.attachments||!item.attachments.length)&&!self.confirmDelete);
         show('msgReply',canAct&&!self.confirmDelete);show('msgEdit',canEdit&&!self.confirmDelete);show('msgDelete',canDelete);
         set('msgDeleteLabel',self.confirmDelete?'Confirm delete':'Delete');
         for(var i=0;i<reactions.length;i++)show('msgReact'+i,canAct&&!self.confirmDelete);

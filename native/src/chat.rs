@@ -60,6 +60,10 @@ struct ChatState {
     #[serde(default)]
     read_receipts_enabled: Option<bool>,
     #[serde(default)]
+    typing_indicators_enabled: Option<bool>,
+    #[serde(skip)]
+    typing_notice: Option<Value>,
+    #[serde(default)]
     groups: BTreeMap<String,crate::groups::GroupInfo>,
     #[serde(default)]
     pending_groups: Vec<PendingGroup>,
@@ -246,6 +250,8 @@ async fn load(store: &AccountState, value: &Value) -> Result<ChatState, &'static
         contact_expiry: BTreeMap::new(),
         blocked_peers: BTreeSet::new(),
         read_receipts_enabled: None,
+        typing_indicators_enabled: None,
+        typing_notice: None,
         groups: BTreeMap::new(),
         pending_groups: Vec::new(),
         pending_sender_envelopes: Vec::new(),
@@ -496,7 +502,7 @@ fn history(state: &ChatState) {
         "attachments":item.attachments.iter().filter_map(|encoded| decode_pointer(encoded).ok())
             .map(|pointer| json!({"type":pointer.content_type,"size":pointer.size})).collect::<Vec<_>>()
     })).collect();
-    emit(json!({"event":"history", "messages": messages,"contacts":names,"blocked":state.blocked_peers}));
+    emit(json!({"event":"history", "messages": messages,"contacts":names,"blocked":state.blocked_peers,"typingEnabled":state.typing_indicators_enabled==Some(true)}));
 }
 fn save_message(state: &mut ChatState, item: History) {
     // Bound the local history and keep duplicate delivery records separate.
@@ -761,6 +767,11 @@ async fn receive(
             Some(proto::content::Content::EditMessage(edit)) => {
                 apply_edit(state,&account.aci.service_id_string(),&peer,&peer,&edit);
             }
+            Some(proto::content::Content::TypingMessage(typing)) => {
+                if peer!=account.aci.service_id_string() && typing_allowed(state,&peer) {
+                    state.typing_notice=typing_event(&peer,&typing,now()?);
+                }
+            }
             Some(proto::content::Content::ReceiptMessage(receipt)) => {
                 if let Some(kind)=receipt.r#type.and_then(|kind|proto::receipt_message::Type::try_from(kind).ok()) {
                     apply_receipt(state,&peer,kind,&receipt.timestamp);
@@ -782,6 +793,7 @@ async fn receive(
                     }
                     Some(proto::sync_message::Content::Configuration(configuration))=>{
                         if configuration.read_receipts.is_some(){state.read_receipts_enabled=configuration.read_receipts;}
+                        if configuration.typing_indicators.is_some(){state.typing_indicators_enabled=configuration.typing_indicators;}
                     }
                     _=>{}
                 }
@@ -960,6 +972,27 @@ fn check_contact_timer(state:&ChatState,peer:&str)->Result<(),&'static str>{
     if state.blocked_peers.contains(peer){return Err("This Signal contact is blocked");}
     if state.contact_expiry.get(peer).is_some_and(|timer|*timer>0) {return Err("Disappearing chat messages are not yet supported on Jibo");}
     Ok(())
+}
+
+fn typing_allowed(state:&ChatState,peer:&str)->bool {
+    state.typing_indicators_enabled==Some(true) && !state.blocked_peers.contains(peer) &&
+        Aci::parse_from_service_id_string(peer).is_some() && state.history.iter().any(|item|item.peer==peer)
+}
+fn typing_event(peer:&str,typing:&proto::TypingMessage,now:u64)->Option<Value>{
+    if typing.group_id.is_some(){return None;}
+    let timestamp=typing.timestamp?;
+    if timestamp.abs_diff(now)>15000{return None;}
+    let action=proto::typing_message::Action::try_from(typing.action?).ok()?;
+    Some(json!({"event":"typing","peer":peer,"started":action==proto::typing_message::Action::Started,"expires":now+15000}))
+}
+async fn send_typing(api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,peer:&str,started:bool)->Result<(),&'static str>{
+    if peer==account.aci.service_id_string()||!typing_allowed(state,peer){return Ok(());}
+    let timestamp=now()?;
+    let action=if started{proto::typing_message::Action::Started}else{proto::typing_message::Action::Stopped};
+    let content=proto::Content{content:Some(proto::content::Content::TypingMessage(proto::TypingMessage{
+        timestamp:Some(timestamp),action:Some(action as i32),group_id:None
+    })),..Default::default()};
+    send_payload(api,store,state,account,peer,None,crate::messages::pad(&content.encode_to_vec()),timestamp,false).await
 }
 
 fn apply_receipt(state:&mut ChatState,peer:&str,kind:proto::receipt_message::Type,timestamps:&[u64]){
@@ -1549,6 +1582,8 @@ async fn send_payload(
     }
     let peer = destination.service_id_string();
     let peer = peer.as_str();
+    let ephemeral=body.is_none()&&!sync&&proto::Content::decode(crate::messages::unpad(&plaintext).unwrap_or_default())
+        .is_ok_and(|content|matches!(content.content,Some(proto::content::Content::TypingMessage(_))));
     let local = ProtocolAddress::new(account.aci.service_id_string(), account.device);
     let mut candidate = state.clone();
     // Only fetch one-time prekeys for a new account/device list or after a mismatched-device response.
@@ -1709,8 +1744,8 @@ async fn send_payload(
                 destination,
                 Timestamp::from_epoch_millis(timestamp),
                 &outgoing,
-                false,
-                true,
+                ephemeral,
+                !ephemeral,
             )
             .await
         };
@@ -1799,7 +1834,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
     state.sender_key_updated=true;
     retry_sender_envelopes(&mut state,&account,store).await?;
     history(&state);
-    if state.read_receipts_enabled.is_none()||now()?.saturating_sub(state.contact_sync_requested)>24*60*60*1000 {
+    if state.read_receipts_enabled.is_none()||state.typing_indicators_enabled.is_none()||now()?.saturating_sub(state.contact_sync_requested)>24*60*60*1000 {
         let _=request_contacts(&api,store,&mut state,&account).await;
     }
     let mut receipts_tick=tokio::time::interval(std::time::Duration::from_secs(5));
@@ -1847,7 +1882,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                 Some(ServerEvent::IncomingMessage{envelope,server_delivery_timestamp,send_ack,..}) => {
                     let mut candidate=state.clone();
                     match receive(&mut candidate,&account,&envelope,server_delivery_timestamp).await.and_then(|_|store.save_chat(&candidate)) {
-                        Ok(()) => { state=candidate; let _=send_ack(http::StatusCode::OK); if let Some(signal)=state.call_signal.take(){emit(signal);} if let Some(notice)=state.call_notice.take(){emit(notice);} retry_sender_envelopes(&mut state,&account,store).await?; history(&state); launch_contact_download(&state,&mut contact_active,&contact_tx); launch_group_fetch(&state,&mut group_active,&socket,&account,&group_tx); }
+                        Ok(()) => { state=candidate; let _=send_ack(http::StatusCode::OK); if let Some(signal)=state.call_signal.take(){emit(signal);} if let Some(notice)=state.call_notice.take(){emit(notice);} if let Some(typing)=state.typing_notice.take(){emit(typing);} retry_sender_envelopes(&mut state,&account,store).await?; history(&state); launch_contact_download(&state,&mut contact_active,&contact_tx); launch_group_fetch(&state,&mut group_active,&socket,&account,&group_tx); }
                         Err(message) => { let _=send_ack(http::StatusCode::SERVICE_UNAVAILABLE); emit(json!({"event":"error","message":message})); break; }
                     }
                 },
@@ -1908,6 +1943,11 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                     if let Some(peer)=request["peer"].as_str(){
                         let _=mark_read(&api,store,&mut state,&account,peer).await;
                         history(&state);
+                    }
+                },
+                Some(request) if request["command"]=="typing" => {
+                    if let (Some(peer),Some(started))=(request["peer"].as_str(),request["started"].as_bool()){
+                        let _=send_typing(&api,store,&mut state,&account,peer,started).await;
                     }
                 },
                 Some(request) if request["command"]=="syncContacts" => {
@@ -2165,6 +2205,8 @@ impl Demo {
             contact_expiry: BTreeMap::new(),
             blocked_peers: BTreeSet::new(),
             read_receipts_enabled: None,
+            typing_indicators_enabled: None,
+            typing_notice: None,
             groups: BTreeMap::new(),
             pending_groups: Vec::new(),
             pending_sender_envelopes: Vec::new(),
@@ -2240,6 +2282,8 @@ impl Demo {
             contact_expiry: BTreeMap::new(),
             blocked_peers: BTreeSet::new(),
             read_receipts_enabled: None,
+            typing_indicators_enabled: None,
+            typing_notice: None,
             groups: BTreeMap::new(),
             pending_groups: Vec::new(),
             pending_sender_envelopes: Vec::new(),
@@ -2384,6 +2428,8 @@ mod tests {
             contact_expiry: BTreeMap::new(),
             blocked_peers: BTreeSet::new(),
             read_receipts_enabled: None,
+            typing_indicators_enabled: None,
+            typing_notice: None,
             groups: BTreeMap::new(),
             pending_groups: Vec::new(),
             pending_sender_envelopes: Vec::new(),
@@ -2665,6 +2711,24 @@ mod tests {
         assert_eq!(contacts[1].1,"Second contact");
         blob.pop();
         assert!(parse_contacts(&blob).is_err());
+    }
+
+    #[tokio::test]
+    async fn typing_requires_phone_permission_and_known_unblocked_peer() {
+        use super::*;
+        let mut demo=Demo::new().await.unwrap();
+        let peer=demo.peer.aci.service_id_string();
+        assert!(!typing_allowed(&demo.state,&peer));
+        demo.state.typing_indicators_enabled=Some(true);
+        demo.state.history.clear();
+        assert!(!typing_allowed(&demo.state,&peer));
+        save_message(&mut demo.state,History{peer:peer.clone(),body:"test".into(),timestamp:987,outgoing:false,status:"received".into(),attachments:Vec::new(),details:MessageDetails::default()});
+        assert!(typing_allowed(&demo.state,&peer));
+        let mut typing=proto::TypingMessage{timestamp:Some(100_000),action:Some(proto::typing_message::Action::Started as i32),group_id:None};
+        assert_eq!(typing_event(&peer,&typing,100_001).unwrap()["started"],true);
+        assert!(typing_event(&peer,&typing,115_001).is_none());
+        typing.group_id=Some(vec![1;32]);assert!(typing_event(&peer,&typing,100_001).is_none());
+        demo.state.blocked_peers.insert(peer.clone());assert!(!typing_allowed(&demo.state,&peer));
     }
 
     #[tokio::test]

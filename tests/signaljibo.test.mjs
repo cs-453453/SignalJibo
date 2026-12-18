@@ -20,8 +20,8 @@ function setup(media) {
         const operation = {mode, event, cancelled: false}; accountEvents.push(operation);
         return () => {operation.cancelled = true;};
     }, (demo, event) => {
-        const session = {demo, event, messages: [], calls: [], resolutions: [], signals: [], actions:[], mediaSetups:0, closed: false}; chats.push(session);
-        return {close() {session.closed = true;}, send(peer, body) {session.messages.push({peer, body});}, call(id,peer,action){session.calls.push({id,peer,action});}, resolve(username){session.resolutions.push(username);},messageAction(value){session.actions.push(value);},mediaSetup(){session.mediaSetups++;},signal(value){session.signals.push(value);}};
+        const session = {demo, event, messages: [], calls: [], resolutions: [], signals: [], actions:[], typing:[], mediaSetups:0, closed: false}; chats.push(session);
+        return {close() {session.closed = true;}, send(peer, body) {session.messages.push({peer, body});}, call(id,peer,action){session.calls.push({id,peer,action});}, resolve(username){session.resolutions.push(username);},messageAction(value){session.actions.push(value);},typing(peer,started){session.typing.push({peer,started});},mediaSetup(){session.mediaSetups++;},signal(value){session.signals.push(value);}};
     }, undefined, media);
     return {skill: new Skill(), checks, accountEvents, chats};
 }
@@ -297,4 +297,27 @@ test('video attachment controls pause, resume, seek, and toggle fullscreen safel
     element.ended=true;element.currentTime=120;skill.view.getComponentById('playerPlay').action.data.callback();assert.equal(element.currentTime,0);
     skill.cancelAttachment();assert.equal(skill.attachmentFullscreen,false);assert.equal(skill.attachmentElement,null);
     skill.close();
+});
+
+
+test('typing signals honor the synchronized setting and stop when leaving the keyboard', () => {
+    const {skill,checks,chats}=setup();skill.open();checks[0].done('passed');skill.startChat(false);
+    const chat=chats[0],history={event:'history',contacts:{alex:'Alex'},messages:[{peer:'alex',body:'Hello',timestamp:1}]};
+    chat.event(history);skill.beginKeyboard('body');skill.typeKey('a');assert.deepEqual(chat.typing,[]);skill.back();
+    chat.event({...history,typingEnabled:true});skill.beginKeyboard('body');skill.typeKey('a');skill.typeKey('b');
+    assert.deepEqual(chat.typing,[{peer:'alex',started:true}]);skill.back();assert.deepEqual(chat.typing[1],{peer:'alex',started:false});
+    chat.event({event:'typing',peer:'alex',started:true,expires:Date.now()+15000});assert.equal(skill.view.getComponentById('chDraft').text,'Typing…');
+    chat.event({event:'typing',peer:'alex',started:false,expires:Date.now()+15000});assert.notEqual(skill.view.getComponentById('chDraft').text,'Typing…');
+    skill.close();
+});
+
+test('forwarding requires selecting an unblocked recipient and another send touch', () => {
+    const {skill,checks,chats}=setup();skill.open();checks[0].done('passed');skill.startChat(false);
+    const chat=chats[0];chat.event({event:'history',contacts:{alex:'Alex',sam:'Sam',blocked:'Blocked'},blocked:['blocked'],messages:[{peer:'alex',body:'Forward this',timestamp:1,outgoing:false}]});
+    skill.openMessage(0);skill.view.getComponentById('msgForward').action.data.callback();assert.equal(skill.state,'forward');
+    assert.equal(skill.view.getComponentById('forwardSend').display.visible,false);
+    skill.view.getComponentById('forwardPeer1').action.data.callback();assert.equal(chat.messages.length,0);
+    assert.equal(skill.view.getComponentById('forwardSend').display.visible,true);
+    skill.view.getComponentById('forwardSend').action.data.callback();assert.deepEqual(chat.messages,[{peer:'sam',body:'Forward this'}]);
+    assert.equal(skill.state,'chat');assert.equal(skill.peer,'sam');skill.close();
 });
