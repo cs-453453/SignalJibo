@@ -84,6 +84,22 @@ def run(binary, video=True):
             raise RuntimeError("Voice-only peers did not connect")
         else:
             print("Voice-only RingRTC peers connected", flush=True)
+        controls = ['microphone', 'camera'] if video else ['microphone']
+        for control in controls:
+            for enabled in (False, True):
+                send("alice", {"command": control, "enabled": enabled})
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    source, event = events.get(timeout=5)
+                    if event["event"] == "error":
+                        raise RuntimeError(event["message"])
+                    if source == "alice" and event["event"] == "control":
+                        if event["kind"] != control or event["enabled"] != enabled:
+                            raise RuntimeError("Unexpected call control acknowledgement")
+                        break
+                else:
+                    raise RuntimeError(f"{control} control timed out")
+        print("RingRTC media controls acknowledged", flush=True)
     finally:
         for name, process in peers.items():
             if process.poll() is None:

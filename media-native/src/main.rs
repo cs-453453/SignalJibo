@@ -16,7 +16,7 @@ use ringrtc::{
         NativePlatform, SignalingSender,
     },
     webrtc::{
-        media::{VideoFrame, VideoPixelFormat, VideoSink, VideoSource},
+        media::{AudioTrack, VideoTrack, VideoFrame, VideoPixelFormat, VideoSink, VideoSource},
         peer_connection::AudioLevel,
         peer_connection_factory::{AudioConfig, IceServer, PeerConnectionFactory},
         peer_connection_observer::NetworkRoute,
@@ -205,6 +205,8 @@ struct Engine {
     manager: CallManager<NativePlatform>,
     context: NativeCallContext,
     source: VideoSource,
+    audio: AudioTrack,
+    video: VideoTrack,
     local_device: DeviceId,
     accept_incoming: Option<CallId>,
 }
@@ -257,8 +259,8 @@ impl Engine {
         let context = NativeCallContext::new(
             setup["hideIp"].as_bool().unwrap_or(true),
             ice,
-            audio,
-            video,
+            audio.clone(),
+            video.clone(),
             Box::new(frames),
         );
         let http = http::DelegatingClient::new(callbacks.clone());
@@ -274,6 +276,8 @@ impl Engine {
             manager,
             context,
             source,
+            audio,
+            video,
             local_device,
             accept_incoming: None,
         })
@@ -382,6 +386,22 @@ impl Engine {
                 }
             }
             "hangup" => self.manager.hangup(),
+            "microphone" => {
+                let enabled = value["enabled"].as_bool().context("Missing microphone state")?;
+                self.audio.set_enabled(enabled);
+                self.manager.active_connection()?.update_sender_status(signaling::SenderStatus {
+                    audio_enabled: Some(enabled), ..Default::default()
+                })?;
+                output(&json!({"event":"control","kind":"microphone","enabled":enabled}))?;
+            }
+            "camera" => {
+                let enabled = value["enabled"].as_bool().context("Missing camera state")?;
+                self.video.set_enabled(enabled);
+                self.manager.active_connection()?.update_sender_status(signaling::SenderStatus {
+                    video_enabled: Some(enabled), ..Default::default()
+                })?;
+                output(&json!({"event":"control","kind":"camera","enabled":enabled}))?;
+            }
             "frame" => {
                 let width = value["width"].as_u64().unwrap_or(0);
                 let height = value["height"].as_u64().unwrap_or(0);

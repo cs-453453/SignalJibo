@@ -48,12 +48,13 @@ function start(root,jibo,setup,receive) {
     function startCamera(){
         if(closed||camera)return;
         camera=new PhotoCamera(jibo,{});
+        var startedCamera=camera;
         camera.on('frame',function(frame){
-            if(!closed&&child.stdin.writable&&(!child.stdin._writableState||child.stdin._writableState.length<320*240*2))
+            if(camera===startedCamera&&!closed&&child.stdin.writable&&(!child.stdin._writableState||child.stdin._writableState.length<320*240*2))
                 send({command:'frame',width:320,height:240,data:frame.toString('base64')});
         });
-        camera.on('failure',function(){fail('Camera stopped');});
-        camera.start().catch(function(){fail('Camera unavailable');});
+        camera.on('failure',function(){if(camera===startedCamera)fail('Camera stopped');});
+        camera.start().catch(function(){if(camera===startedCamera)fail('Camera unavailable');});
     }
     child.stdout.on('data',function(data){
         if(closed)return;
@@ -63,7 +64,7 @@ function start(root,jibo,setup,receive) {
             if(line.length>1024*1024){fail('Video response too large');return;}
             try{
                 var message=JSON.parse(line);
-                if(['ready','signal','state','frame','error'].indexOf(message.event)<0)throw Error('Invalid media event');
+                if(['ready','signal','state','frame','error','control'].indexOf(message.event)<0)throw Error('Invalid media event');
                 if(message.event==='ready'&&setup.video!==false)startCamera();
                 if(message.event==='state'&&message.state==='ended')stopCamera();
                 receive(message);
@@ -76,6 +77,6 @@ function start(root,jibo,setup,receive) {
     child.on('error',function(){fail('Could not start video');});
     child.on('close',function(){clearTimeout(killTimer);if(!closed){closed=true;stopCamera();receive({event:'error',message:'Video process disconnected'});}});
     send(setup);
-    return {send:send,close:close,hangup:function(){stopCamera();send({command:'hangup'});}};
+    return {send:send,close:close,setCamera:function(enabled){if(!enabled)stopCamera();send({command:'camera',enabled:enabled});if(enabled)startCamera();},hangup:function(){stopCamera();send({command:'hangup'});}};
 }
 module.exports={available:available,start:start,draw:draw};

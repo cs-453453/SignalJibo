@@ -260,3 +260,22 @@ test('chat search finds contacts and older message text then opens the matching 
     skill.finishKeyboard();assert.deepEqual(skill.peers(),['sam']);
     skill.close();
 });
+
+test('connected call controls toggle the microphone and camera by touch', () => {
+    const commands=[], cameras=[];let callback;
+    const media={available:()=>true,start(setup,event){callback=event;return {send:value=>commands.push(value),setCamera:value=>cameras.push(value),hangup(){},close(){}};}};
+    const {skill,checks,chats}=setup(media);skill.open();checks[0].done('passed');skill.startChat(false);
+    const chat=chats[0];chat.event({event:'connected',self:'self'});
+    chat.event({event:'history',messages:[],contacts:{alex:'Alex'}});
+    skill.beginMedia(false,true);chat.event({event:'mediaSetup',device:2,relays:[]});callback({event:'ready'});
+    assert.equal(skill.view.getComponentById('videoMute').display.visible,false);
+    callback({event:'state',state:'connected'});
+    skill.view.getComponentById('videoMute').action.data.callback();
+    assert.equal(skill.view.getComponentById('videoMuteText').text,'Unmute mic');
+    assert.deepEqual(commands[1],{command:'microphone',enabled:false});
+    skill.view.getComponentById('videoCamera').action.data.callback();
+    assert.deepEqual(cameras,[false]);
+    skill.view.getComponentById('videoCamera').action.data.callback();
+    assert.deepEqual(cameras,[false,true]);
+    skill.close();
+});

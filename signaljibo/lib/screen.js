@@ -25,7 +25,7 @@ var messages = {
 };
 var QR_STATES = ['qr', 'linkWaiting'];
 var ATTACHMENT_COMPONENTS=['attachmentTitle','attachmentHint','attachmentSend','attachmentSendText','attachmentBack','attachmentBackText','attachmentNext','attachmentNextText'];
-var MEDIA_COMPONENTS=['videoStatus','videoPeer','videoHangup','videoHangupText'];
+var MEDIA_COMPONENTS=['videoStatus','videoPeer','videoHangup','videoHangupText','videoMute','videoMuteText','videoCamera','videoCameraText'];
 var CALL_COMPONENTS = ['callTitle','callPeer','callHint','callAccept','callAcceptText','callDecline','callDeclineText'];
 function ownIcon(name) { return path.join(__dirname, '..', 'resources', 'icons', name + '.png'); }
 
@@ -43,7 +43,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             this.qrTexture = null;
             this.history = []; this.contacts={}; this.blocked=[]; this.peer = null; this.contactPage = 0; this.searchQuery=''; this.messagePage=0; this.messageTarget=null;this.detailPage=0;this.confirmDelete=false; this.chatNotice = ''; this.chatSession = null; this.draft = ''; this.demo = false; this.upper = false; this.canTestBackground=!!backgroundTest;
             this.incoming = null; this.callTimer = null;
-            this.mediaAvailable=!!(media&&media.available());this.mediaSession=null;this.mediaReady=false;this.pendingSignals=[];this.mediaPending=null;this.mediaStatus='';this.mediaVideo=true;this.ownPeer=null;this.videoCanvas=null;this.videoTexture=null;this.videoSprite=null;
+            this.mediaAvailable=!!(media&&media.available());this.mediaSession=null;this.mediaReady=false;this.pendingSignals=[];this.mediaPending=null;this.mediaStatus='';this.mediaVideo=true;this.mediaConnected=false;this.micEnabled=true;this.cameraEnabled=true;this.ownPeer=null;this.videoCanvas=null;this.videoTexture=null;this.videoSprite=null;
             this.canRecordVideo=attachments.supportedVideo();this.attachmentJob=null;this.attachmentPreview=null;this.attachmentUrl=null;this.attachmentSprite=null;this.attachmentTexture=null;this.attachmentElement=null;this.attachmentTimer=null;this.attachmentItem=null;this.attachmentIndex=0;
             this.ringTone = new CallTone(jibo,{warn:function(){}},{src:'jibo-anim-db-animations://audio/device/ds_double_pulse_01.m4a',volume:0.7});
         }
@@ -95,6 +95,10 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                     label('videoPeer',' ',640,120,30,1000,'#BBC6CA'),
                     button('videoHangup','core://resources/actionIcons/cancel.png',1070,500,[0xF2474B,0xA3202E],function(){self.hangupVideo();}),
                     label('videoHangupText','Hang up',1142,678,32,260,'#FFFFFF'),
+                    {type:'Button',id:'videoMute',assets:[],position:{x:30,y:500},hitArea:{x:0,y:0,width:225,height:85},action:{type:views.ActionData.CALLBACK,data:{callback:function(){if(self.active())self.toggleMic();}}}},
+                    label('videoMuteText','Mute mic',142,542,32,225,'#25F2FB'),
+                    {type:'Button',id:'videoCamera',assets:[],position:{x:30,y:600},hitArea:{x:0,y:0,width:225,height:85},action:{type:views.ActionData.CALLBACK,data:{callback:function(){if(self.active())self.toggleCamera();}}}},
+                    label('videoCameraText','Camera off',142,642,32,225,'#25F2FB'),
                     label('attachmentTitle','Attachment',640,48,44,1000,'#FFFFFF'),
                     label('attachmentHint',' ',640,105,30,1000,'#BBC6CA'),
                     button('attachmentSend','core://resources/actionIcons/ok.png',1030,400,[0x23BD78,0x126C49],function(){self.sendAttachment();}),
@@ -153,6 +157,10 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                 }else if(isMedia){
                     this.view.getComponentById('videoStatus').text=this.mediaStatus||'Connecting…';
                     this.view.getComponentById('videoPeer').text=String(this.contacts[this.peer]||this.peer||'').slice(0,36);
+                    self.show('videoMute',this.mediaConnected);self.show('videoMuteText',this.mediaConnected);
+                    self.show('videoCamera',this.mediaConnected&&this.mediaVideo);self.show('videoCameraText',this.mediaConnected&&this.mediaVideo);
+                    this.view.getComponentById('videoMuteText').text=this.micEnabled?'Mute mic':'Unmute mic';
+                    this.view.getComponentById('videoCameraText').text=this.cameraEnabled?'Camera off':'Camera on';
                 }else chatView.render(self);
                 return;
             }
@@ -439,7 +447,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             if(jibo.privacyController&&jibo.privacyController.enabled){this.chatNotice='Turn off privacy mode to make a call';this.state='chat';this.clearIncoming();this.render();return;}
             if(incoming&&(!this.incoming||!this.pendingSignals.length))return;
             if(incoming){this.peer=this.incoming.peer;video=!!this.incoming.video;}
-            this.mediaVideo=video!==false;
+            this.mediaVideo=video!==false;this.mediaConnected=false;this.micEnabled=true;this.cameraEnabled=this.mediaVideo;
             this.mediaPending={incoming:incoming,peer:this.peer,video:this.mediaVideo};
             this.clearIncoming();this.mediaReady=false;this.mediaStatus='Connecting…';this.state='video';
             this.chatSession.mediaSetup();this.render();
@@ -459,6 +467,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                         }else self.mediaSession.send({command:'start',peer:pending.peer,video:pending.video});
                     }else if(event.event==='state'){
                         if(event.state==='ended'){var reason=event.reason;self.endMedia(reason==='ConnectionFailure'?'Could not connect the call':reason==='Timeout'?'Call timed out':reason==='SignalingFailure'?'Call signaling failed':reason==='InternalFailure'?'Call media failed':'Call ended');return;}
+                        self.mediaConnected=event.state==='connected';
                         self.mediaStatus=event.state==='connected'?(pending.video?'Video call':'Voice call'):event.state==='ringing'?'Ringing…':'Connecting…';
                     }else if(event.event==='frame'&&pending.video){self.drawVideo(event);}
                     else if(event.event==='error'){self.endMedia(event.message||'Call failed');return;}
@@ -491,6 +500,15 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             this.mediaSession=null;this.mediaReady=false;this.mediaPending=null;
             if(session)setTimeout(function(){session.close();},300);
             this.clearVideo();this.chatNotice=message;this.state='chat';this.render();
+        }
+        toggleMic(){
+            if(!this.mediaConnected||!this.mediaSession)return;
+            this.micEnabled=!this.micEnabled;this.mediaSession.send({command:'microphone',enabled:this.micEnabled});this.render();
+        }
+        toggleCamera(){
+            if(!this.mediaConnected||!this.mediaVideo||!this.mediaSession||!this.mediaSession.setCamera)return;
+            if(!this.cameraEnabled&&jibo.privacyController&&jibo.privacyController.enabled)return;
+            this.cameraEnabled=!this.cameraEnabled;this.mediaSession.setCamera(this.cameraEnabled);this.render();
         }
         hangupVideo(){
             if(this.mediaSession){this.mediaSession.hangup();this.mediaStatus='Hanging up…';this.render();}
