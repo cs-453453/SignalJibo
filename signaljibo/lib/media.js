@@ -64,7 +64,7 @@ function start(root,jibo,setup,receive) {
             try{
                 var message=JSON.parse(line);
                 if(['ready','signal','state','frame','error'].indexOf(message.event)<0)throw Error('Invalid media event');
-                if(message.event==='ready')startCamera();
+                if(message.event==='ready'&&setup.video!==false)startCamera();
                 if(message.event==='state'&&message.state==='ended')stopCamera();
                 receive(message);
             }catch(_){fail('Invalid video response');return;}

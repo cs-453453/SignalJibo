@@ -194,3 +194,23 @@ test('a packaged media engine starts only when the incoming call is touched', ()
     skill.close();
     assert.equal(stopped,1);
 });
+
+test('voice-only calls never request a video camera and cannot call Note to Self', () => {
+    const commands=[];let setupValue,callback;
+    const media={available:()=>true,start(setup,event){setupValue=setup;callback=event;return {send:value=>commands.push(value),hangup(){},close(){}};}};
+    const {skill,checks,chats}=setup(media);skill.open();checks[0].done('passed');skill.startChat(false);
+    const chat=chats[0];chat.event({event:'connected',self:'self'});
+    chat.event({event:'history',messages:[],contacts:{self:'Note to self',test:'Test contact'}});
+    skill.peer='self';skill.render();
+    assert.equal(skill.view.getComponentById('chVoiceCall').display.visible,false);
+    skill.beginMedia(false,false);assert.equal(chat.mediaSetups,0);
+    skill.peer='test';skill.render();skill.view.getComponentById('chVoiceCall').action.data.callback();
+    assert.equal(chat.mediaSetups,1);
+    chat.event({event:'mediaSetup',device:2,relays:[]});
+    assert.equal(setupValue.video,false);
+    callback({event:'ready'});
+    assert.deepEqual(commands[0],{command:'start',peer:'test',video:false});
+    callback({event:'state',state:'connected'});
+    assert.equal(skill.view.getComponentById('videoStatus').text,'Voice call');
+    skill.close();
+});

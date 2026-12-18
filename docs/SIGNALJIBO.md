@@ -55,3 +55,18 @@ https://github.com/signalapp/Signal-Desktop and https://github.com/signalapp/lib
 On the development Mac, RingRTC v2.76.0 passed all 125 upstream simulated incoming and outgoing tests. The native generated-video check then delivered 74 frames to the synthetic callee, with physical microphone and playback initialization disabled. This validates host WebRTC only.
 
 The standalone media adapter has been built against RingRTC v2.76.0 on the development host. Two helper processes exchanged synthetic signaling and generated video in both directions. The robot integration uses the native touch call screen, temporary preview camera frames, authenticated call relays and RingRTC’s audio device layer. The optional media ZIP packaging includes camera, microphone and Jibo API permissions. The ARMv7 build is still experimental.
+
+## Mobile feature coverage
+
+The standalone skill targets the Signal iOS feature set using the release-matched Desktop and native libraries. Current verified hardware functions include linked-device registration and two-way Note to Self messages. Contact messaging, username resolution, message history, and touch-only background incoming-call signaling have protocol or synthetic coverage. The ARMv7 WebRTC archive has been compiled from Signal's source. Voice-only signaling and two-way generated video pass in host RingRTC tests. The physical media adapter and audio device integration are under development.
+
+Photo and short video attachments use authenticated encrypted Signal attachment pointers, private temporary files, and an explicitly initiated capture or playback screen. Attachment ciphertext and linked-device pointer synchronization have native tests. Live CDN transfer and Jibo playback/recording still require device validation.
+
+Further mobile functionality requires implementation and integration tests:
+
+- Conversation list and initial contact/history synchronization, message requests, contact/profile management, typing indicators, replies, reactions, edit/delete, forwarding, pinned messages, delivery/read receipts, search, archive and mute.
+- Group messaging, member management and invitations, group calls and call links, call records, audio controls, camera switching and screen sharing appropriate to robot hardware.
+- Standard media, file and audio messages, stickers, view-once media, disappearing messages with linked-device timer synchronization, stories and their privacy controls.
+- Account management, linked-device removal, notification and data preferences, safety-number and identity verification, blocking, reporting, backups and history transfer.
+
+Reference: [Signal Support](https://support.signal.org/hc/en-us) and the matching [Signal Desktop source](https://github.com/signalapp/Signal-Desktop).

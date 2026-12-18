@@ -18,6 +18,11 @@ http = { workspace = true }
 libsignal-protocol = { workspace = true }
 aes = { workspace = true }
 ctr = { workspace = true }
+cbc = { workspace = true }
+bytes = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 serde_json = { workspace = true }

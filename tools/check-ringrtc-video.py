@@ -73,6 +73,8 @@ def run_test(ringrtc, log, adapter=False):
                 cwd=ringrtc,check=True,timeout=1800)
             subprocess.run(["python3",str(tools/"test-media-adapter.py"),"--binary",
                 str(ringrtc/"target/debug/signaljibo-media")],check=True,timeout=90)
+            subprocess.run(["python3",str(tools/"test-media-adapter.py"),"--binary",
+                str(ringrtc/"target/debug/signaljibo-media"),"--voice"],check=True,timeout=90)
     finally:
         direct.write_text(original_direct)
         audio.write_text(original_audio)

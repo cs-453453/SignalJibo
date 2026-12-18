@@ -10,7 +10,7 @@ import threading
 import time
 
 
-def run(binary):
+def run(binary, video=True):
     events = queue.Queue()
     peers = {
         name: subprocess.Popen([str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -33,7 +33,7 @@ def run(binary):
             for index, name in enumerate(peers, 1)}
     try:
         for name in peers:
-            send(name, {"command": "setup", "device": 2, "relays": [], "hideIp": False})
+            send(name, {"command": "setup", "device": 2, "relays": [], "hideIp": False, "video": video})
         ready = set()
         deadline = time.monotonic() + 15
         while len(ready) != 2 and time.monotonic() < deadline:
@@ -42,12 +42,12 @@ def run(binary):
                 ready.add(name)
         if len(ready) != 2:
             raise RuntimeError("Media helpers did not start")
-        send("alice", {"command": "start", "peer": "bob", "id": "42"})
+        send("alice", {"command": "start", "peer": "bob", "id": "42", "video": video})
         connected, received = set(), set()
         deadline = time.monotonic() + 25
         next_frame = 0
         color = base64.b64encode(bytes([100]) * (320 * 240) + bytes([128]) * (320 * 240 // 2)).decode()
-        while time.monotonic() < deadline and len(received) < 2:
+        while time.monotonic() < deadline and (len(received) < 2 if video else len(connected) < 2):
             try:
                 source, event = events.get(timeout=0.05)
             except queue.Empty:
@@ -56,6 +56,8 @@ def run(binary):
             else:
                 kind = event["event"]
                 if kind == "signal":
+                    if event["kind"]=="offer" and event["video"] != video:
+                        raise RuntimeError("Incorrect call media type")
                     target = event["peer"]
                     send(target, dict(event, command="receive", peer=source, senderDevice=2,
                                       remoteIdentity=keys[source], localIdentity=keys[target], age=0))
@@ -70,13 +72,18 @@ def run(binary):
                     received.add(source)
                 elif kind == "error":
                     raise RuntimeError(event["message"])
-            if len(connected) == 2 and time.monotonic() >= next_frame:
+            if video and len(connected) == 2 and time.monotonic() >= next_frame:
                 for name in peers:
                     send(name, {"command": "frame", "width": 320, "height": 240, "data": color})
                 next_frame = time.monotonic() + 0.05
-        if received != set(peers):
-            raise RuntimeError(f"Only {sorted(received)} received native video")
-        print("Two-way generated video reached both RingRTC media adapters", flush=True)
+        if video:
+            if received != set(peers):
+                raise RuntimeError(f"Only {sorted(received)} received native video")
+            print("Two-way generated video reached both RingRTC media adapters", flush=True)
+        elif connected != set(peers):
+            raise RuntimeError("Voice-only peers did not connect")
+        else:
+            print("Voice-only RingRTC peers connected", flush=True)
     finally:
         for name, process in peers.items():
             if process.poll() is None:
@@ -91,5 +98,6 @@ def run(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--voice", action="store_true")
     args = parser.parse_args()
-    run(args.binary.resolve())
+    run(args.binary.resolve(), not args.voice)

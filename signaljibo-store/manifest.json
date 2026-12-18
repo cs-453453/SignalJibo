@@ -1,11 +1,13 @@
 {
   "name": "SignalJibo",
-  "version": "0.1.12",
+  "version": "0.1.14",
   "supported": "3.2.0",
   "type": "skill",
   "permissions": [
     "run-programs",
-    "background"
+    "background",
+    "camera",
+    "jibo-apis"
   ],
   "phrases": [
     "signaljibo",

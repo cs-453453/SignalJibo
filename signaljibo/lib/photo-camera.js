@@ -107,6 +107,22 @@ class PhotoCamera extends events.EventEmitter {
             image.src = url;
         });
     }
+    takePhoto() {
+        if (this.active) return Promise.reject(Error('camera_busy'));
+        if (this.jibo.privacyController && this.jibo.privacyController.enabled) return Promise.reject(Error('privacy_enabled'));
+        if (!this.address) return Promise.reject(Error('camera_media_service_missing'));
+        var controller = this.jibo.cameraStreamController;
+        if (controller && controller.state && controller.state !== 'off') return Promise.reject(Error('camera_busy'));
+        this.active=true;var generation=++this.generation,self=this;
+        return this.request('POST','/media/photo',{camera:1,type:1,filters:[]},65536).then(function(result){
+            self.check(generation);
+            var photo=JSON.parse(result.toString());
+            if(!photo||typeof photo.id!=='string'||!photo.id.length||photo.id.length>4096)throw Error('camera_invalid_photo');
+            return self.request('GET','/media/photo?id='+encodeURIComponent(photo.id),null,4*1024*1024);
+        }).then(function(jpeg){
+            self.check(generation);self.stop();return jpeg;
+        }).catch(function(error){self.stop();throw error;});
+    }
     capture(generation) {
         var self = this;
         Promise.resolve().then(function () {

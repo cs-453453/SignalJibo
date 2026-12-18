@@ -7,6 +7,7 @@ mod account_state;
 mod messages;
 mod protocol_store;
 mod chat;
+mod attachments;
 
 use libsignal_provisioning::{RecvProvisionCiphertextState, encrypt_provision_message};
 

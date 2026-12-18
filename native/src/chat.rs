@@ -67,6 +67,8 @@ struct History {
     timestamp: u64,
     outgoing: bool,
     status: String,
+    #[serde(default)]
+    attachments: Vec<String>,
 }
 struct Account {
     aci: Aci,
@@ -435,7 +437,12 @@ fn emit(value: Value) {
 fn history(state: &ChatState) {
     let mut names = state.contacts.clone();
     names.extend(state.profile_names.clone());
-    emit(json!({"event":"history", "messages": state.history,"contacts":names}));
+    let messages: Vec<_> = state.history.iter().map(|item| json!({
+        "peer":item.peer,"body":item.body,"timestamp":item.timestamp,"outgoing":item.outgoing,"status":item.status,
+        "attachments":item.attachments.iter().filter_map(|encoded| decode_pointer(encoded).ok())
+            .map(|pointer| json!({"type":pointer.content_type,"size":pointer.size})).collect::<Vec<_>>()
+    })).collect();
+    emit(json!({"event":"history", "messages": messages,"contacts":names}));
 }
 fn save_message(state: &mut ChatState, item: History) {
     // Bound the local history and keep duplicate delivery records separate.
@@ -631,17 +638,12 @@ async fn receive(
             }
         }
     }
-    if let Ok((body, timestamp)) = crate::messages::decode_text(&plaintext) {
-        save_message(
-            state,
-            History {
-                peer: peer.clone(),
-                body,
-                timestamp,
-                outgoing: false,
-                status: "received".into(),
-            },
-        );
+    if let Ok(content) = proto::Content::decode(crate::messages::unpad(&plaintext).unwrap_or_default()) {
+        if let Some(proto::content::Content::DataMessage(data)) = content.content {
+            if let Some((body,timestamp,attachments)) = describe_data(data) {
+                save_message(state, History {peer:peer.clone(),body,timestamp,outgoing:false,status:"received".into(),attachments});
+            }
+        }
     }
     if peer == account.aci.service_id_string() && remote_device != account.device {
         if let Some(item) = decode_sent_sync(&plaintext) {
@@ -663,6 +665,41 @@ async fn receive(
     Ok(())
 }
 
+fn decode_pointer(encoded: &str) -> Result<proto::AttachmentPointer, &'static str> {
+    let data=STANDARD.decode(encoded).map_err(|_| "Invalid stored attachment")?;
+    proto::AttachmentPointer::decode(data.as_slice()).map_err(|_| "Invalid stored attachment")
+}
+fn describe_data(data: proto::DataMessage) -> Option<(String,u64,Vec<String>)> {
+    if data.attachments.is_empty() {
+        let (body,time)=crate::messages::decode_data_text(data).ok()?;
+        return Some((body,time,Vec::new()));
+    }
+    if data.group_v2.is_some() || data.flags.unwrap_or_default()!=0 || data.expire_timer.unwrap_or_default()!=0 || data.is_view_once.unwrap_or_default() {
+        return None;
+    }
+    let timestamp=data.timestamp.filter(|time|*time>0)?;
+    let wrappers:Vec<_>=data.attachments.iter().filter(|pointer|{
+        pointer.content_type.as_deref().and_then(crate::attachments::kind).is_some()
+            && pointer.size.is_some_and(|size|size>0 && size as usize<=crate::attachments::MAX_MEDIA)
+            && pointer.key.as_ref().is_some_and(|key|key.len()==64)
+            && pointer.digest.as_ref().is_some_and(|digest|digest.len()==32)
+    }).take(8).collect();
+    if wrappers.is_empty(){return None;}
+    let label=wrappers.iter().filter_map(|a|a.content_type.as_deref().and_then(crate::attachments::kind)).collect::<Vec<_>>().join(", ");
+    let body=data.body.filter(|value|!value.trim().is_empty()).map(|caption|format!("{label}: {caption}")).unwrap_or(label);
+    let encoded=wrappers.into_iter().map(|p| STANDARD.encode(p.encode_to_vec())).collect();
+    Some((body,timestamp,encoded))
+}
+fn content_attachments(payload:&[u8])->Vec<String> {
+    let Ok(content)=proto::Content::decode(crate::messages::unpad(payload).unwrap_or_default()) else {return Vec::new();};
+    match content.content {
+        Some(proto::content::Content::DataMessage(data))=>describe_data(data).map(|(_,_,p)|p).unwrap_or_default(),
+        Some(proto::content::Content::SyncMessage(sync))=>if let Some(proto::sync_message::Content::Sent(sent))=sync.content{
+            sent.message.and_then(describe_data).map(|(_,_,p)|p).unwrap_or_default()
+        }else{Vec::new()},
+        _=>Vec::new(),
+    }
+}
 fn decode_sent_sync(plaintext: &[u8]) -> Option<History> {
     let content = proto::Content::decode(crate::messages::unpad(plaintext).ok()?).ok()?;
     let proto::content::Content::SyncMessage(sync) = content.content? else {
@@ -676,7 +713,7 @@ fn decode_sent_sync(plaintext: &[u8]) -> Option<History> {
         sent.destination_service_id.as_deref(),
     )?
     .service_id_string();
-    let (body, time) = crate::messages::decode_data_text(sent.message?).ok()?;
+    let (body, time, attachments) = describe_data(sent.message?)?;
     let timestamp = sent.timestamp.filter(|timestamp| *timestamp == time)?;
     Some(History {
         peer,
@@ -684,6 +721,7 @@ fn decode_sent_sync(plaintext: &[u8]) -> Option<History> {
         timestamp,
         outgoing: true,
         status: "sent".into(),
+        attachments,
     })
 }
 
@@ -691,18 +729,12 @@ fn sent_sync(peer: &str, body: &str, timestamp: u64) -> Result<Vec<u8>, &'static
     if body.trim().is_empty() || body.len() > 2048 || timestamp == 0 {
         return Err("Invalid text message");
     }
-    let destination =
-        ServiceId::parse_from_service_id_string(peer).ok_or("Invalid synced recipient")?;
-    let sent = proto::sync_message::Sent {
-        destination_service_id_binary: Some(destination.service_id_binary()),
-        timestamp: Some(timestamp),
-        message: Some(proto::DataMessage {
-            body: Some(body.to_owned()),
-            timestamp: Some(timestamp),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    sent_sync_data(peer, proto::DataMessage{body:Some(body.to_owned()),timestamp:Some(timestamp),..Default::default()}, timestamp)
+}
+
+fn sent_sync_data(peer: &str, message: proto::DataMessage, timestamp:u64) -> Result<Vec<u8>, &'static str> {
+    let destination=ServiceId::parse_from_service_id_string(peer).ok_or("Invalid synced recipient")?;
+    let sent=proto::sync_message::Sent {destination_service_id_binary:Some(destination.service_id_binary()),timestamp:Some(timestamp),message:Some(message),..Default::default()};
     let mut rng = rand::rng();
     let padding_len = rng.random_range(1..=512);
     let mut padding = vec![0; padding_len];
@@ -978,6 +1010,34 @@ async fn send(
     .await
 }
 
+async fn send_attachment(api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,peer:&str,content_type:&str,name:&str)->Result<(),&'static str>{
+    let label=crate::attachments::kind(content_type).ok_or("Unsupported attachment type")?;
+    if ServiceId::parse_from_service_id_string(peer).is_none(){return Err("Invalid attachment recipient");}
+    let plaintext=store.take_attachment(name,crate::attachments::MAX_MEDIA)?;
+    let size=plaintext.len() as u32;
+    let (ciphertext,key,digest)=crate::attachments::encrypt(&plaintext)?;
+    let form=api.get_upload_form(ciphertext.len() as u64).await.map_err(|_| "Could not get Signal upload form")?;
+    let (cdn,cdn_key)=crate::attachments::upload(form,ciphertext).await?;
+    let timestamp=now()?;
+    let pointer=proto::AttachmentPointer{
+        attachment_identifier:Some(proto::attachment_pointer::AttachmentIdentifier::CdnKey(cdn_key)),
+        cdn_number:Some(cdn),key:Some(key),digest:Some(digest),size:Some(size),content_type:Some(content_type.into()),
+        upload_timestamp:Some(timestamp),..Default::default()
+    };
+    let own=account.aci.service_id_string();
+    let message=proto::DataMessage{timestamp:Some(timestamp),attachments:vec![pointer],profile_key:Some(account.profile_key.to_vec()),..Default::default()};
+    let sync=sent_sync_data(peer,message.clone(),timestamp)?;
+    if peer==own {
+        return send_payload(api,store,state,account,peer,Some(label),sync,timestamp,true).await;
+    }
+    let content=proto::Content{content:Some(proto::content::Content::DataMessage(message)),..Default::default()};
+    send_payload(api,store,state,account,peer,Some(label),crate::messages::pad(&content.encode_to_vec()),timestamp,false).await?;
+    if send_payload(api,store,state,account,&own,None,sync,timestamp,true).await.is_err(){
+        emit(json!({"event":"error","message":"Attachment sent; phone history sync unavailable"}));
+    }
+    Ok(())
+}
+
 async fn send_payload(
     api: &Api,
     store: &AccountState,
@@ -1135,6 +1195,7 @@ async fn send_payload(
                     timestamp,
                     outgoing: true,
                     status: "sending".into(),
+                    attachments: content_attachments(&plaintext),
                 },
             );
         }
@@ -1239,7 +1300,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
             }
         }
     });
-    emit(json!({"event":"connected"}));
+    emit(json!({"event":"connected","self":account.aci.service_id_string()}));
     history(&state);
     loop {
         tokio::select! {
@@ -1276,6 +1337,29 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                         Err(message)=>emit(json!({"event":"error","message":message})),
                     }
                     history(&state);
+                },
+                Some(request) if request["command"]=="sendAttachment" => {
+                    let result=match (request["peer"].as_str(),request["type"].as_str(),request["file"].as_str()){
+                        (Some(peer),Some(kind),Some(file))=>send_attachment(&api,store,&mut state,&account,peer,kind,file).await,
+                        _=>Err("Invalid attachment request"),
+                    };
+                    if let Err(message)=result{emit(json!({"event":"error","message":message}));}
+                    history(&state);
+                },
+                Some(request) if request["command"]=="openAttachment" => {
+                    let result=async{
+                        let peer=request["peer"].as_str().ok_or("Missing attachment sender")?;
+                        let time=request["timestamp"].as_u64().ok_or("Missing attachment timestamp")?;
+                        let index=request["index"].as_u64().and_then(|i|usize::try_from(i).ok()).ok_or("Missing attachment index")?;
+                        let item=state.history.iter().find(|item|item.peer==peer&&item.timestamp==time).ok_or("Attachment message missing")?;
+                        let pointer=decode_pointer(item.attachments.get(index).ok_or("Attachment missing")?)?;
+                        let kind=pointer.content_type.as_deref().ok_or("Missing attachment type")?;
+                        let raw=crate::attachments::download(&pointer).await?;
+                        let file=store.write_attachment(&raw)?;
+                        emit(json!({"event":"attachment","file":file,"type":kind,"peer":peer,"timestamp":time,"index":index}));
+                        Ok::<(),&'static str>(())
+                    }.await;
+                    if let Err(message)=result{emit(json!({"event":"error","message":message}));}
                 },
                 Some(request) if request["command"]=="resolve" => {
                     if let Some(username)=request["username"].as_str().filter(|name|name.len()<=80){
@@ -1536,6 +1620,7 @@ impl Demo {
                 timestamp: now()?,
                 outgoing: false,
                 status: "synthetic".into(),
+                attachments: Vec::new(),
             },
         );
         Ok(Self {
@@ -1610,6 +1695,7 @@ impl Demo {
                 timestamp: time,
                 outgoing: true,
                 status: "sent".into(),
+                attachments: Vec::new(),
             },
         );
         let reply = synthetic_send(
@@ -1898,6 +1984,26 @@ mod tests {
         assert_eq!(decoded.body, "Phone message");
         assert_eq!(decoded.timestamp, 12345);
         assert!(decoded.outgoing);
+    }
+
+    #[test]
+    fn sent_attachment_sync_preserves_pointer_and_rejects_view_once() {
+        use super::*;
+        let peer = "02020202-0202-0202-0202-020202020202";
+        let pointer = proto::AttachmentPointer {
+            attachment_identifier: Some(proto::attachment_pointer::AttachmentIdentifier::CdnKey("fixture".into())),
+            content_type: Some("image/jpeg".into()), size: Some(123), cdn_number: Some(3),
+            key: Some(vec![8;64]), digest: Some(vec![9;32]), ..Default::default()
+        };
+        let mut message = proto::DataMessage{timestamp:Some(12345),attachments:vec![pointer.clone()],..Default::default()};
+        let content = sent_sync_data(peer,message.clone(),12345).unwrap();
+        let decoded = decode_sent_sync(&content).unwrap();
+        assert_eq!(decoded.peer,peer);
+        assert_eq!(decoded.body,"Photo");
+        assert_eq!(decoded.timestamp,12345);
+        assert_eq!(decode_pointer(&decoded.attachments[0]).unwrap(),pointer);
+        message.is_view_once=Some(true);
+        assert!(decode_sent_sync(&sent_sync_data(peer,message,12345).unwrap()).is_none());
     }
 
     #[tokio::test]

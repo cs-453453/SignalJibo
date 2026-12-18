@@ -20,6 +20,7 @@ function create(root, launch) {
             if (value.state === 'ringing') call = value;
             else if (call && call.id === value.id && call.peer === value.peer) {call=null;signals=[];}
         }
+        if(value.event==='attachment'&&!listeners.length){try{require('./attachments').open(value.file);}catch(_){}return;}
         listeners.slice().forEach(function (listener) { listener(value); });
     }
     function ensure() {
@@ -63,6 +64,8 @@ function create(root, launch) {
             var closed = false;
             return {
                 send: function (peer, body) { if (child) child.send(peer, body); },
+                sendAttachment:function(peer,type,file){if(child)child.sendAttachment(peer,type,file);else require('./attachments').discard(file);},
+                openAttachment:function(peer,time,index){if(child)child.openAttachment(peer,time,index);},
                 mediaSetup:function(){if(child)child.mediaSetup();},
                 signal:function(value){if(child)child.signal(value);},
                 resolve: function (username) { if (child) child.resolve(username); },

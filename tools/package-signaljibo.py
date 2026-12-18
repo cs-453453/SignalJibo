@@ -32,7 +32,7 @@ def package(binary, output, provenance, media=None, release_version=None):
         media_data=media.read_bytes()
         if len(media_data)<52 or media_data[:6]!=b'\x7fELF\x01\x01' or media_data[18:20]!=b'\x28\x00':
             raise ValueError("expected an ARM32 media executable")
-        manifest["permissions"].extend(["camera","microphone","jibo-apis"])
+        manifest["permissions"].append("microphone")
         entries["signaljibo/bin/signaljibo-media"]=media_data
         for file in (ROOT/"media-native").rglob("*"):
             if file.is_file() and "target" not in file.parts:

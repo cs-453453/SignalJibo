@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Private, atomic storage for account registration. Pending data is retained if
 //! the server's outcome is unknown so a retry cannot silently duplicate a device.
-use std::{fs::{self, File, OpenOptions}, io::Write, os::unix::fs::{OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}};
+use std::{fs::{self, File, OpenOptions}, io::{Read, Write}, os::unix::fs::{OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}};
 use serde_json::Value;
 
 pub struct AccountState { directory: PathBuf }
@@ -39,6 +39,27 @@ impl AccountState {
         self.sync_directory()?;
         fs::remove_file(self.pending()).map_err(|_| "Could not remove pending registration")?;
         self.sync_directory()
+    }
+    pub fn take_attachment(&self,name:&str,max:usize)->Result<Vec<u8>,&'static str>{
+        if !name.starts_with("attachment-out-") || name.len()!=47 || !name[15..].bytes().all(|b|b.is_ascii_hexdigit()) {
+            return Err("Invalid attachment file");
+        }
+        let path=self.directory.join(name);
+        let metadata=fs::symlink_metadata(&path).map_err(|_| "Attachment file missing")?;
+        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > max as u64 {return Err("Attachment is empty or too large");}
+        let mut data=Vec::new();
+        let result=File::open(&path).and_then(|file|file.take(max as u64+1).read_to_end(&mut data));
+        let _=fs::remove_file(&path);
+        result.map_err(|_| "Could not read attachment")?;
+        if data.len()>max{return Err("Attachment is too large");}
+        Ok(data)
+    }
+    pub fn write_attachment(&self,data:&[u8])->Result<String,&'static str>{
+        let name=format!("attachment-view-{}", format_args!("{:032x}",rand::random::<u128>()));
+        let path=self.directory.join(&name);
+        let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(|_| "Could not save attachment")?;
+        if file.write_all(data).is_err(){let _=fs::remove_file(path);return Err("Could not save attachment");}
+        Ok(name)
     }
     pub fn lock_chat(&self) -> Result<File, &'static str> {
         let file = OpenOptions::new().read(true).write(true).create(true).mode(0o600)

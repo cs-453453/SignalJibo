@@ -218,6 +218,7 @@ impl Engine {
         let audio = factory.create_outgoing_audio_track()?;
         let source = factory.create_outgoing_video_source()?;
         let video = factory.create_outgoing_video_track(&source)?;
+        video.set_enabled(setup["video"].as_bool().unwrap_or(true));
         let mut ice = Vec::new();
         if let Some(relays) = setup["relays"].as_array() {
             for relay in relays {
@@ -359,7 +360,11 @@ impl Engine {
                 } else {
                     CallId::random()
                 },
-                CallMediaType::Video,
+                if value["video"].as_bool().unwrap_or(true) {
+                    CallMediaType::Video
+                } else {
+                    CallMediaType::Audio
+                },
                 self.local_device,
             ),
             "receive" => self.receive(value)?,
