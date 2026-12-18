@@ -2,7 +2,7 @@
 'use strict';
 // Native BEam text-chat view. A synthetic session is always labelled as such.
 var KEYS = ['1234567890','qwertyuiop','asdfghjkl-','zxcvbnm:.?'];
-var NAMES = ['chTitle','chNotice','chPeer','chDraft','chBack','chNew','chCompose','chOlder','chNewer','chPage','chBackLabel','chPhoto','chPhotoLabel','chClip','chClipLabel','chVoiceCall','chVoiceCallLabel','chVideoCall','chVideoCallLabel','chBackground','chBackgroundLabel','chTestCall','chTestCallLabel','chNewLabel','chComposeLabel','chOlderLabel','chNewerLabel'];
+var NAMES = ['chTitle','chNotice','chPeer','chDraft','chBack','chNew','chSync','chSyncLabel','chCompose','chOlder','chNewer','chPage','chBackLabel','chPhoto','chPhotoLabel','chClip','chClipLabel','chVoiceCall','chVoiceCallLabel','chVideoCall','chVideoCallLabel','chBackground','chBackgroundLabel','chTestCall','chTestCallLabel','chNewLabel','chComposeLabel','chOlderLabel','chNewerLabel'];
 for(var i=0;i<4;i++){NAMES.push('chContact'+i,'chContactLabel'+i);}
 for(var i=0;i<5;i++){NAMES.push('chLine'+i,'chItem'+i);}
 var KEY_NAMES=['keyTitle','keyText','keyDone','keyCancel','keyErase','keySpace','keyShift','keyDoneLabel','keyCancelLabel','keyEraseLabel','keySpaceLabel','keyShiftLabel'];
@@ -28,6 +28,7 @@ module.exports={
         touch('chVideoCall','Video call',990,20,250,65,function(){self.beginMedia(false,true);},'#25F2FB');
         touch('chBackground','Test closed call',35,445,365,60,function(){self.testBackgroundCall();},'#25F2FB');
         touch('chTestCall','Test call',35,620,270,70,function(){self.testCall();},'#25F2FB');
+        touch('chSync','Sync contacts',35,102,365,45,function(){if(self.chatSession&&self.chatSession.syncContacts)self.chatSession.syncContacts();},'#25F2FB');
         touch('chNew','New chat',35,620,270,70,function(){self.beginKeyboard('peer');},'#25F2FB');
         touch('chCompose','Write message',435,620,340,70,function(){self.beginKeyboard('body');},'#25F2FB');
         touch('chPhoto','Photo',775,620,115,70,function(){self.captureAttachment(false);},'#25F2FB');
@@ -55,20 +56,22 @@ module.exports={
         set('chTitle',self.demo?'Test messages':'Signal messages');
         set('chNotice',self.chatNotice||(self.demo?'Synthetic account • no live messages':'Encrypted direct messages'));
         var peers=self.peers(), start=self.contactPage*4;
-        var canCall=!self.demo&&self.mediaAvailable&&!!self.peer&&self.peer!==self.ownPeer;
+        var blocked=self.blocked&&self.blocked.indexOf(self.peer)>=0;
+        var canCall=!self.demo&&self.mediaAvailable&&!!self.peer&&self.peer!==self.ownPeer&&!blocked;
         ['chVoiceCall','chVoiceCallLabel','chVideoCall','chVideoCallLabel'].forEach(function(id){self.show(id,canCall);});
         self.show('chBackground',self.demo&&self.canTestBackground);self.show('chBackgroundLabel',self.demo&&self.canTestBackground);
         self.show('chTestCall',self.demo);self.show('chTestCallLabel',self.demo);
+        self.show('chSync',!self.demo);self.show('chSyncLabel',!self.demo);
         self.show('chNew',!self.demo);self.show('chNewLabel',!self.demo);
         for(var i=0;i<4;i++){var peer=peers[start+i];self.show('chContact'+i,!!peer);set('chContactLabel'+i,peer?((peer===self.peer?'› ':'')+name(peer,self)):' ');}
         if(self.demo){self.show('chOlder',false);self.show('chOlderLabel',false);self.show('chNewer',false);self.show('chNewerLabel',false);}
         set('chPage',self.demo?' ':peers.length?String(start+1)+'–'+Math.min(start+4,peers.length)+' of '+peers.length:'No conversations');
         set('chPeer',self.peer?name(self.peer,self):'Choose a conversation');
         var items=self.history.filter(function(m){return m.peer===self.peer;}).slice(-5);
-        self.show('chPhoto',!self.demo&&!!self.peer);self.show('chPhotoLabel',!self.demo&&!!self.peer);
-        self.show('chClip',!self.demo&&!!self.peer&&self.canRecordVideo);self.show('chClipLabel',!self.demo&&!!self.peer&&self.canRecordVideo);
+        self.show('chPhoto',!self.demo&&!!self.peer&&!blocked);self.show('chPhotoLabel',!self.demo&&!!self.peer&&!blocked);
+        self.show('chClip',!self.demo&&!!self.peer&&self.canRecordVideo&&!blocked);self.show('chClipLabel',!self.demo&&!!self.peer&&self.canRecordVideo&&!blocked);
         for(i=0;i<5;i++){var item=items[i],hasMedia=!!(item&&item.attachments&&item.attachments.length);self.show('chItem'+i,hasMedia);set('chLine'+i,item?cut((item.outgoing?'You: ':'Them: ')+item.body+(hasMedia?' · Tap to open':'')+((item.status==='unknown'||item.status==='sending')?' (unconfirmed)':item.status==='delivered'?' ✓':item.status==='read'||item.status==='viewed'?' ✓✓':''),49):' ');}
-        set('chDraft',self.peer?'Tap Write message to reply':'Messages appear after a contact writes to you');
-        self.show('chCompose',!!self.peer);self.show('chComposeLabel',!!self.peer);
+        set('chDraft',blocked?'Contact blocked on Signal':self.peer?'Tap Write message to reply':'Messages appear after a contact writes to you');
+        self.show('chCompose',!!self.peer&&!blocked);self.show('chComposeLabel',!!self.peer&&!blocked);
     }
 };

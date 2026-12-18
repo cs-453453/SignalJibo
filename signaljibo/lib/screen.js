@@ -40,7 +40,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             this.qr = null;
             this.qrSprite = null;
             this.qrTexture = null;
-            this.history = []; this.contacts={}; this.peer = null; this.contactPage = 0; this.chatNotice = ''; this.chatSession = null; this.draft = ''; this.demo = false; this.upper = false; this.canTestBackground=!!backgroundTest;
+            this.history = []; this.contacts={}; this.blocked=[]; this.peer = null; this.contactPage = 0; this.chatNotice = ''; this.chatSession = null; this.draft = ''; this.demo = false; this.upper = false; this.canTestBackground=!!backgroundTest;
             this.incoming = null; this.callTimer = null;
             this.mediaAvailable=!!(media&&media.available());this.mediaSession=null;this.mediaReady=false;this.pendingSignals=[];this.mediaPending=null;this.mediaStatus='';this.mediaVideo=true;this.ownPeer=null;this.videoCanvas=null;this.videoTexture=null;this.videoSprite=null;
             this.canRecordVideo=attachments.supportedVideo();this.attachmentJob=null;this.attachmentPreview=null;this.attachmentUrl=null;this.attachmentSprite=null;this.attachmentTexture=null;this.attachmentElement=null;this.attachmentTimer=null;this.attachmentItem=null;this.attachmentIndex=0;
@@ -280,14 +280,15 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             if(!chat)return;
             this.cancelCurrent();if(this.chatSession)this.chatSession.close();
             var self=this,generation=this.generation;
-            this.clearIncoming();this.stopMedia();this.pendingSignals=[];this.demo=demo;this.ownPeer=null;this.history=[];this.contacts={};this.peer=null;this.contactPage=0;this.state='chat';this.chatNotice='Connecting…';this.render();
+            this.clearIncoming();this.stopMedia();this.pendingSignals=[];this.demo=demo;this.ownPeer=null;this.history=[];this.contacts={};this.blocked=[];this.peer=null;this.contactPage=0;this.state='chat';this.chatNotice='Connecting…';this.render();
             var receive=function(message){
                 if(self.generation!==generation||!self.view)return;
                 if(message.event==='connected'){self.chatNotice='';self.ownPeer=message.self||null;}
                 else if(message.event==='history'){
-                    self.history=Array.isArray(message.messages)?message.messages:[];self.contacts=message.contacts||{};if(self.chatNotice==='Sending…'||self.chatNotice==='Sending attachment…')self.chatNotice='';
+                    self.history=Array.isArray(message.messages)?message.messages:[];self.contacts=message.contacts||{};self.blocked=message.blocked||[];if(self.chatNotice==='Sending…'||self.chatNotice==='Sending attachment…')self.chatNotice='';
                     if(!self.peer&&self.history.length)self.peer=self.history[self.history.length-1].peer;else if(!self.peer){var peers=Object.keys(self.contacts);if(peers.length===1)self.peer=peers[0];}
-                }else if(message.event==='resolved'){self.peer=message.peer;self.contacts[message.peer]=message.username;self.chatNotice='';}
+                }else if(message.event==='contactSync'){self.chatNotice=message.state==='complete'?'Contacts synchronized':'Waiting for contacts from your phone…';}
+                else if(message.event==='resolved'){self.peer=message.peer;self.contacts[message.peer]=message.username;self.chatNotice='';}
                 else if(message.event==='attachment'){try{var data=attachments.open(message.file);if(self.state==='attachment'&&self.attachmentItem&&message.peer===self.attachmentItem.peer&&message.timestamp===self.attachmentItem.timestamp&&message.index===self.attachmentIndex){self.attachmentPreview={data:data,type:message.type};self.attachmentStatus='';self.displayAttachment();}}catch(_){self.attachmentStatus='Could not open attachment';}}
                 else if(message.event==='error'){if(self.state==='attachment')self.attachmentStatus=String(message.message||'Attachment failed');self.chatNotice=String(message.message||'Message error').slice(0,84);if(self.state==='video'&&!self.mediaSession)self.endMedia(self.chatNotice);}
                 else if(message.event==='closed'){self.chatNotice='Disconnected';self.clearIncoming();if(self.state==='video')self.endMedia('Signal disconnected');else if(self.state==='ringing')self.state='chat';}

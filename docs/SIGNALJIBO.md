@@ -62,6 +62,8 @@ The standalone skill targets the Signal iOS feature set using the release-matche
 
 Photo and short video attachments use authenticated encrypted Signal attachment pointers, private temporary files, and an explicitly initiated capture or playback screen. Attachment ciphertext and linked-device pointer synchronization have native tests. Hardware tests using the linked account uploaded a generated PNG and a generated two-second WebM clip to Note to Self, then downloaded and authenticated both through the real Signal CDN. Jibo displayed the photo and played the video; separate physical camera recording and rendering on an iOS recipient remain to be verified. Incoming authenticated delivery/read receipts update message state, with durable delivery-receipt retries for sealed-sender messages.
 
+Contact sync now requests the phone’s contact attachment, validates and parses the length-delimited records, and imports contact names and disappearing-message preferences. Synced ACI blocks suppress messages and calls, and the account’s read-receipt preference controls incoming receipt visibility. Contact sync has parser tests and real Signal request acceptance on Jibo. The phone response has yet to be observed.
+
 Further mobile functionality requires implementation and integration tests:
 
 - Conversation list and initial contact/history synchronization, message requests, contact/profile management, typing indicators, replies, reactions, edit/delete, forwarding, pinned messages, delivery/read receipts, search, archive and mute.

@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap,BTreeSet},
     io::{BufRead, Write},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -48,6 +48,16 @@ struct ChatState {
     history: Vec<History>,
     #[serde(default)]
     contacts: BTreeMap<String, String>,
+    #[serde(default)]
+    contact_sync_requested: u64,
+    #[serde(default)]
+    pending_contact_sync: Option<String>,
+    #[serde(default)]
+    contact_expiry: BTreeMap<String,u32>,
+    #[serde(default)]
+    blocked_peers: BTreeSet<String>,
+    #[serde(default)]
+    read_receipts_enabled: Option<bool>,
     #[serde(default)]
     profile_keys: BTreeMap<String, String>,
     #[serde(default)]
@@ -202,6 +212,11 @@ async fn load(store: &AccountState, value: &Value) -> Result<ChatState, &'static
         pni,
         history: Vec::new(),
         contacts: BTreeMap::new(),
+        contact_sync_requested: 0,
+        pending_contact_sync: None,
+        contact_expiry: BTreeMap::new(),
+        blocked_peers: BTreeSet::new(),
+        read_receipts_enabled: None,
         profile_keys: BTreeMap::new(),
         profile_names: BTreeMap::new(),
         profile_attempts: BTreeMap::new(),
@@ -438,14 +453,14 @@ fn emit(value: Value) {
     let _ = std::io::stdout().flush();
 }
 fn history(state: &ChatState) {
-    let mut names = state.contacts.clone();
-    names.extend(state.profile_names.clone());
+    let mut names = state.profile_names.clone();
+    names.extend(state.contacts.clone());
     let messages: Vec<_> = state.history.iter().map(|item| json!({
         "peer":item.peer,"body":item.body,"timestamp":item.timestamp,"outgoing":item.outgoing,"status":item.status,
         "attachments":item.attachments.iter().filter_map(|encoded| decode_pointer(encoded).ok())
             .map(|pointer| json!({"type":pointer.content_type,"size":pointer.size})).collect::<Vec<_>>()
     })).collect();
-    emit(json!({"event":"history", "messages": messages,"contacts":names}));
+    emit(json!({"event":"history", "messages": messages,"contacts":names,"blocked":state.blocked_peers}));
 }
 fn save_message(state: &mut ChatState, item: History) {
     // Bound the local history and keep duplicate delivery records separate.
@@ -595,6 +610,13 @@ async fn receive(
             return Err("Unexpected linked-device identity");
         }
     }
+    if state.blocked_peers.contains(&peer) {
+        if let Some(guid)=guid {
+            state.seen.push(guid);
+            if state.seen.len()>2000{state.seen.remove(0);}
+        }
+        return Ok(());
+    }
     if let Some(mut signal) = media_signal(
         &plaintext,
         &peer,
@@ -650,6 +672,11 @@ async fn receive(
     if let Ok(content) = proto::Content::decode(crate::messages::unpad(&plaintext).unwrap_or_default()) {
         match content.content {
             Some(proto::content::Content::DataMessage(data)) => {
+                if data.group_v2.is_none() && peer!=account.aci.service_id_string() {
+                    if let Some(timer)=data.expire_timer {
+                        state.contact_expiry.insert(peer.clone(),timer);
+                    }
+                }
                 if let Some((body,timestamp,attachments)) = describe_data(data) {
                     save_message(state, History {peer:peer.clone(),body,timestamp,outgoing:false,status:"received".into(),attachments});
                     if envelope.r#type()==proto::envelope::Type::UnidentifiedSender && peer!=account.aci.service_id_string() {
@@ -661,6 +688,26 @@ async fn receive(
             Some(proto::content::Content::ReceiptMessage(receipt)) => {
                 if let Some(kind)=receipt.r#type.and_then(|kind|proto::receipt_message::Type::try_from(kind).ok()) {
                     apply_receipt(state,&peer,kind,&receipt.timestamp);
+                }
+            }
+            Some(proto::content::Content::SyncMessage(sync)) if peer==account.aci.service_id_string() && u32::from(remote_device)==1 => {
+                match sync.content {
+                    Some(proto::sync_message::Content::Contacts(contacts))=>{
+                        if let Some(pointer)=contacts.blob {
+                            if pointer.size.is_some_and(|size|size as usize<=crate::attachments::MAX_MEDIA) {
+                                state.pending_contact_sync=Some(STANDARD.encode(pointer.encode_to_vec()));
+                            }
+                        }
+                    }
+                    Some(proto::sync_message::Content::Blocked(blocked))=>{
+                        state.blocked_peers=blocked_contacts(blocked);
+                        state.blocked_peers.remove(&account.aci.service_id_string());
+                        state.pending_delivery_receipts.retain(|peer,_|!state.blocked_peers.contains(peer));
+                    }
+                    Some(proto::sync_message::Content::Configuration(configuration))=>{
+                        if configuration.read_receipts.is_some(){state.read_receipts_enabled=configuration.read_receipts;}
+                    }
+                    _=>{}
                 }
             }
             _=>{}
@@ -686,7 +733,80 @@ async fn receive(
     Ok(())
 }
 
+fn parse_contacts(mut data:&[u8])->Result<Vec<(String,String,Option<u32>)>,&'static str>{
+    let mut contacts=Vec::new();
+    while !data.is_empty() {
+        let length=prost::decode_length_delimiter(&mut data).map_err(|_| "Invalid contact sync framing")?;
+        if length==0||length>data.len(){return Err("Invalid contact sync length");}
+        let details=proto::ContactDetails::decode(&data[..length]).map_err(|_| "Invalid contact sync entry")?;
+        data=&data[length..];
+        let avatar=details.avatar.as_ref().and_then(|avatar|avatar.length).unwrap_or(0) as usize;
+        if avatar>data.len(){return Err("Invalid contact avatar length");}
+        data=&data[avatar..];
+        let Some(aci)=service_id(details.aci_binary.as_deref(),details.aci.as_deref()) else {continue;};
+        if !matches!(aci,ServiceId::Aci(_)){continue;}
+        let id=aci.service_id_string();
+        let name=details.name.filter(|name|!name.trim().is_empty()).or(details.number).unwrap_or_else(||id.clone());
+        contacts.push((id,name.chars().take(100).collect(),details.expire_timer));
+        if contacts.len()>10000{return Err("Contact sync is too large");}
+    }
+    Ok(contacts)
+}
+async fn download_contacts(encoded:&str)->Result<Vec<(String,String,Option<u32>)>,&'static str>{
+    let pointer=decode_pointer(encoded)?;
+    if pointer.size==Some(0){return Ok(Vec::new());}
+    parse_contacts(&crate::attachments::download(&pointer).await?)
+}
+fn apply_contact_sync(store:&AccountState,state:&mut ChatState,account:&Account,contacts:Vec<(String,String,Option<u32>)>)->Result<(),&'static str>{
+    for (peer,name,timer) in contacts {
+        if peer==account.aci.service_id_string(){continue;}
+        state.contacts.insert(peer.clone(),name);
+        if let Some(timer)=timer{state.contact_expiry.insert(peer,timer);}
+    }
+    state.pending_contact_sync=None;
+    store.save_chat(state)
+}
+fn launch_contact_download(state:&ChatState,active:&mut Option<String>,tx:&mpsc::Sender<(String,Result<Vec<(String,String,Option<u32>)>,&'static str>)>){
+    let Some(encoded)=state.pending_contact_sync.clone() else{return;};
+    if active.is_some(){return;}
+    *active=Some(encoded.clone());
+    let tx=tx.clone();
+    tokio::spawn(async move{
+        let result=download_contacts(&encoded).await;
+        let _=tx.send((encoded,result)).await;
+    });
+}
+fn blocked_contacts(blocked:proto::sync_message::Blocked)->BTreeSet<String>{
+    let binary=blocked.acis_binary.iter().map(Vec::as_slice).chain(blocked.blocked_acis.iter().filter_map(|entry|entry.aci_binary.as_deref()));
+    let ids=binary.filter_map(|bytes|ServiceId::parse_from_service_id_binary(bytes)).chain(blocked.acis.iter().filter_map(|id|ServiceId::parse_from_service_id_string(id)));
+    ids.filter(|id|matches!(id,ServiceId::Aci(_))).map(|id|id.service_id_string()).collect()
+}
+async fn request_sync(api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,kind:proto::sync_message::request::Type)->Result<(),&'static str>{
+    let timestamp=now()?;
+    let mut padding=vec![0;rand::rng().random_range(1..=512)];
+    rand::rng().fill(padding.as_mut_slice());
+    let content=proto::Content{content:Some(proto::content::Content::SyncMessage(proto::SyncMessage{
+        content:Some(proto::sync_message::Content::Request(proto::sync_message::Request{r#type:Some(kind as i32)})),
+        padding:Some(padding),..Default::default()
+    })),..Default::default()};
+    let payload=crate::messages::pad(&content.encode_to_vec());
+    send_payload(api,store,state,account,&account.aci.service_id_string(),None,payload,timestamp,true).await
+}
+async fn request_contacts(api:&Api,store:&AccountState,state:&mut ChatState,account:&Account)->Result<(),&'static str>{
+    use proto::sync_message::request::Type;
+    request_sync(api,store,state,account,Type::Blocked).await?;
+    request_sync(api,store,state,account,Type::Configuration).await?;
+    request_sync(api,store,state,account,Type::Contacts).await?;
+    state.contact_sync_requested=now()?;store.save_chat(state)
+}
+fn check_contact_timer(state:&ChatState,peer:&str)->Result<(),&'static str>{
+    if state.blocked_peers.contains(peer){return Err("This Signal contact is blocked");}
+    if state.contact_expiry.get(peer).is_some_and(|timer|*timer>0) {return Err("Disappearing chat messages are not yet supported on Jibo");}
+    Ok(())
+}
+
 fn apply_receipt(state:&mut ChatState,peer:&str,kind:proto::receipt_message::Type,timestamps:&[u64]){
+    if kind!=proto::receipt_message::Type::Delivery && state.read_receipts_enabled!=Some(true){return;}
     for item in &mut state.history {
         if !item.outgoing || item.peer!=peer || !timestamps.contains(&item.timestamp) {continue;}
         let rank=match item.status.as_str(){"viewed"=>3,"read"=>2,"delivered"=>1,_=>0};
@@ -1019,6 +1139,7 @@ async fn send(
     peer: &str,
     body: &str,
 ) -> Result<(), &'static str> {
+    check_contact_timer(state,peer)?;
     let timestamp = now()?;
     let own = account.aci.service_id_string();
     // Note to Self is an encrypted sync message to our other linked devices.
@@ -1059,6 +1180,7 @@ async fn send(
 }
 
 async fn send_attachment(api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,peer:&str,content_type:&str,name:&str)->Result<(),&'static str>{
+    check_contact_timer(state,peer)?;
     let label=crate::attachments::kind(content_type).ok_or("Unsupported attachment type")?;
     if ServiceId::parse_from_service_id_string(peer).is_none(){return Err("Invalid attachment recipient");}
     let plaintext=store.take_attachment(name,crate::attachments::MAX_MEDIA)?;
@@ -1097,6 +1219,7 @@ async fn send_payload(
     timestamp: u64,
     sync: bool,
 ) -> Result<(), &'static str> {
+    if !sync&&state.blocked_peers.contains(peer){return Err("This Signal contact is blocked");}
     let destination =
         ServiceId::parse_from_service_id_string(peer).ok_or("Enter a valid Signal service ID")?;
     if (destination == ServiceId::from(account.aci)) != sync {
@@ -1350,10 +1473,28 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
     });
     emit(json!({"event":"connected","self":account.aci.service_id_string()}));
     history(&state);
+    if state.read_receipts_enabled.is_none()||now()?.saturating_sub(state.contact_sync_requested)>24*60*60*1000 {
+        let _=request_contacts(&api,store,&mut state,&account).await;
+    }
     let mut receipts_tick=tokio::time::interval(std::time::Duration::from_secs(5));
+    let mut contact_tick=tokio::time::interval(std::time::Duration::from_secs(60));
+    let (contact_tx,mut contact_rx)=mpsc::channel(1);
+    let mut contact_active=None;
     loop {
         tokio::select! {
-            _=receipts_tick.tick()=>{let _=flush_delivery_receipts(&api,store,&mut state,&account).await;},
+            _=receipts_tick.tick()=>{
+                let _=flush_delivery_receipts(&api,store,&mut state,&account).await;
+            },
+            _=contact_tick.tick()=>{launch_contact_download(&state,&mut contact_active,&contact_tx);},
+            Some((encoded,result))=contact_rx.recv()=>{
+                contact_active=None;
+                if state.pending_contact_sync.as_deref()==Some(encoded.as_str()){
+                    if let Ok(contacts)=result{
+                        apply_contact_sync(store,&mut state,&account,contacts)?;
+                        emit(json!({"event":"contactSync","state":"complete"}));history(&state);
+                    }
+                }
+            },
             _=profile_refresh.tick()=>{
                 if refresh_profiles(&api,store,&mut state).await{history(&state);}
             },
@@ -1364,7 +1505,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                 Some(ServerEvent::IncomingMessage{envelope,server_delivery_timestamp,send_ack,..}) => {
                     let mut candidate=state.clone();
                     match receive(&mut candidate,&account,&envelope,server_delivery_timestamp).await.and_then(|_|store.save_chat(&candidate)) {
-                        Ok(()) => { state=candidate; let _=send_ack(http::StatusCode::OK); if let Some(signal)=state.call_signal.take(){emit(signal);} if let Some(notice)=state.call_notice.take(){emit(notice);} history(&state); }
+                        Ok(()) => { state=candidate; let _=send_ack(http::StatusCode::OK); if let Some(signal)=state.call_signal.take(){emit(signal);} if let Some(notice)=state.call_notice.take(){emit(notice);} history(&state); launch_contact_download(&state,&mut contact_active,&contact_tx); }
                         Err(message) => { let _=send_ack(http::StatusCode::SERVICE_UNAVAILABLE); emit(json!({"event":"error","message":message})); break; }
                     }
                 },
@@ -1410,6 +1551,12 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                         Ok::<(),&'static str>(())
                     }.await;
                     if let Err(message)=result{emit(json!({"event":"error","message":message}));}
+                },
+                Some(request) if request["command"]=="syncContacts" => {
+                    match request_contacts(&api,store,&mut state,&account).await {
+                        Ok(())=>emit(json!({"event":"contactSync","state":"requested"})),
+                        Err(message)=>emit(json!({"event":"error","message":message})),
+                    }
                 },
                 Some(request) if request["command"]=="resolve" => {
                     if let Some(username)=request["username"].as_str().filter(|name|name.len()<=80){
@@ -1655,6 +1802,11 @@ impl Demo {
             pni: None,
             history: Vec::new(),
             contacts: BTreeMap::new(),
+            contact_sync_requested: 0,
+            pending_contact_sync: None,
+            contact_expiry: BTreeMap::new(),
+            blocked_peers: BTreeSet::new(),
+            read_receipts_enabled: None,
             profile_keys: BTreeMap::new(),
             profile_names: BTreeMap::new(),
             profile_attempts: BTreeMap::new(),
@@ -1720,6 +1872,11 @@ impl Demo {
             pni: None,
             history: Vec::new(),
             contacts: BTreeMap::new(),
+            contact_sync_requested: 0,
+            pending_contact_sync: None,
+            contact_expiry: BTreeMap::new(),
+            blocked_peers: BTreeSet::new(),
+            read_receipts_enabled: None,
             profile_keys: BTreeMap::new(),
             profile_names: BTreeMap::new(),
             profile_attempts: BTreeMap::new(),
@@ -1854,6 +2011,11 @@ mod tests {
             pni: None,
             history: Vec::new(),
             contacts: BTreeMap::new(),
+            contact_sync_requested: 0,
+            pending_contact_sync: None,
+            contact_expiry: BTreeMap::new(),
+            blocked_peers: BTreeSet::new(),
+            read_receipts_enabled: None,
             profile_keys: BTreeMap::new(),
             profile_names: BTreeMap::new(),
             profile_attempts: BTreeMap::new(),
@@ -2039,11 +2201,45 @@ mod tests {
         assert!(decoded.outgoing);
     }
 
+    #[test]
+    fn blocked_sync_normalizes_legacy_and_current_aci_fields() {
+        use super::*;
+        let old="02020202-0202-0202-0202-020202020202";
+        let modern="03030303-0303-0303-0303-030303030303";
+        let blocked=proto::sync_message::Blocked{
+            acis:vec![old.into(),"invalid".into()],
+            blocked_acis:vec![proto::sync_message::blocked::BlockedAci{aci_binary:Some(vec![3;16]),timestamp:Some(1)}],
+            ..Default::default()
+        };
+        assert_eq!(blocked_contacts(blocked),BTreeSet::from([old.into(),modern.into()]));
+    }
+
+    #[test]
+    fn contact_sync_parser_handles_delimited_records_and_avatar_trailers() {
+        use super::*;
+        let first=proto::ContactDetails { aci:Some("02020202-0202-0202-0202-020202020202".into()),name:Some("First contact".into()),
+            avatar:Some(proto::contact_details::Avatar{content_type:Some("image/png".into()),length:Some(3)}),
+            expire_timer:Some(60),..Default::default()};
+        let second=proto::ContactDetails { aci:Some("03030303-0303-0303-0303-030303030303".into()),name:Some("Second contact".into()),..Default::default()};
+        let mut blob=Vec::new();
+        first.encode_length_delimited(&mut blob).unwrap();
+        blob.extend_from_slice(&[1,2,3]);
+        second.encode_length_delimited(&mut blob).unwrap();
+        let contacts=parse_contacts(&blob).unwrap();
+        assert_eq!(contacts.len(),2);
+        assert_eq!(contacts[0].1,"First contact");
+        assert_eq!(contacts[0].2,Some(60));
+        assert_eq!(contacts[1].1,"Second contact");
+        blob.pop();
+        assert!(parse_contacts(&blob).is_err());
+    }
+
     #[tokio::test]
     async fn receipts_only_update_the_addressed_outgoing_message_and_do_not_regress() {
         use super::*;
         let mut demo=Demo::new().await.unwrap();
         let peer=demo.peer.aci.service_id_string();
+        demo.state.read_receipts_enabled=Some(true);
         save_message(&mut demo.state,History{peer:peer.clone(),body:"receipt test".into(),timestamp:987,outgoing:true,status:"sent".into(),attachments:Vec::new()});
         apply_receipt(&mut demo.state,"another-contact",proto::receipt_message::Type::Delivery,&[987]);
         assert_eq!(demo.state.history.last().unwrap().status,"sent");
