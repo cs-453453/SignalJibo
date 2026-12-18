@@ -67,7 +67,7 @@ module.exports={
         var items=self.history.filter(function(m){return m.peer===self.peer;}).slice(-5);
         self.show('chPhoto',!self.demo&&!!self.peer);self.show('chPhotoLabel',!self.demo&&!!self.peer);
         self.show('chClip',!self.demo&&!!self.peer&&self.canRecordVideo);self.show('chClipLabel',!self.demo&&!!self.peer&&self.canRecordVideo);
-        for(i=0;i<5;i++){var item=items[i],hasMedia=!!(item&&item.attachments&&item.attachments.length);self.show('chItem'+i,hasMedia);set('chLine'+i,item?cut((item.outgoing?'You: ':'Them: ')+item.body+(hasMedia?' · Tap to open':'')+((item.status==='unknown'||item.status==='sending')?' (unconfirmed)':''),49):' ');}
+        for(i=0;i<5;i++){var item=items[i],hasMedia=!!(item&&item.attachments&&item.attachments.length);self.show('chItem'+i,hasMedia);set('chLine'+i,item?cut((item.outgoing?'You: ':'Them: ')+item.body+(hasMedia?' · Tap to open':'')+((item.status==='unknown'||item.status==='sending')?' (unconfirmed)':item.status==='delivered'?' ✓':item.status==='read'||item.status==='viewed'?' ✓✓':''),49):' ');}
         set('chDraft',self.peer?'Tap Write message to reply':'Messages appear after a contact writes to you');
         self.show('chCompose',!!self.peer);self.show('chComposeLabel',!!self.peer);
     }

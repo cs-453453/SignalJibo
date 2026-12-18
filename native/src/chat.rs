@@ -55,6 +55,8 @@ struct ChatState {
     #[serde(skip)]
     profile_attempts: BTreeMap<String, String>,
     seen: Vec<String>,
+    #[serde(default)]
+    pending_delivery_receipts: BTreeMap<String, Vec<u64>>,
     #[serde(skip)]
     call_notice: Option<Value>,
     #[serde(skip)]
@@ -204,6 +206,7 @@ async fn load(store: &AccountState, value: &Value) -> Result<ChatState, &'static
         profile_names: BTreeMap::new(),
         profile_attempts: BTreeMap::new(),
         seen: Vec::new(),
+        pending_delivery_receipts: BTreeMap::new(),
         call_notice: None,
         call_signal: None,
     };
@@ -473,14 +476,20 @@ async fn receive(
     if guid.as_ref().is_some_and(|id| state.seen.contains(id)) {
         return Ok(());
     }
-    if envelope.r#type() == proto::envelope::Type::ServerDeliveryReceipt {
-        return Ok(());
-    }
     let destination = service_id(
         envelope.destination_service_id_binary.as_deref(),
         envelope.destination_service_id.as_deref(),
     )
     .ok_or("Missing message destination")?;
+    if envelope.r#type() == proto::envelope::Type::ServerDeliveryReceipt {
+        if destination != ServiceId::from(account.aci) {
+            return Err("Delivery receipt for a different account");
+        }
+        if let (Some(sender),Some(timestamp))=(service_id(envelope.source_service_id_binary.as_deref(),envelope.source_service_id.as_deref()),envelope.client_timestamp) {
+            apply_receipt(state,&sender.service_id_string(),proto::receipt_message::Type::Delivery,&[timestamp]);
+        }
+        return Ok(());
+    }
     let protocol = if destination == ServiceId::from(account.aci) {
         &mut state.aci
     } else if account
@@ -639,10 +648,22 @@ async fn receive(
         }
     }
     if let Ok(content) = proto::Content::decode(crate::messages::unpad(&plaintext).unwrap_or_default()) {
-        if let Some(proto::content::Content::DataMessage(data)) = content.content {
-            if let Some((body,timestamp,attachments)) = describe_data(data) {
-                save_message(state, History {peer:peer.clone(),body,timestamp,outgoing:false,status:"received".into(),attachments});
+        match content.content {
+            Some(proto::content::Content::DataMessage(data)) => {
+                if let Some((body,timestamp,attachments)) = describe_data(data) {
+                    save_message(state, History {peer:peer.clone(),body,timestamp,outgoing:false,status:"received".into(),attachments});
+                    if envelope.r#type()==proto::envelope::Type::UnidentifiedSender && peer!=account.aci.service_id_string() {
+                        let pending=state.pending_delivery_receipts.entry(peer.clone()).or_default();
+                        if !pending.contains(&timestamp) && pending.len()<100 {pending.push(timestamp);}
+                    }
+                }
             }
+            Some(proto::content::Content::ReceiptMessage(receipt)) => {
+                if let Some(kind)=receipt.r#type.and_then(|kind|proto::receipt_message::Type::try_from(kind).ok()) {
+                    apply_receipt(state,&peer,kind,&receipt.timestamp);
+                }
+            }
+            _=>{}
         }
     }
     if peer == account.aci.service_id_string() && remote_device != account.device {
@@ -660,6 +681,33 @@ async fn receive(
         state.seen.push(guid);
         if state.seen.len() > 2000 {
             state.seen.remove(0);
+        }
+    }
+    Ok(())
+}
+
+fn apply_receipt(state:&mut ChatState,peer:&str,kind:proto::receipt_message::Type,timestamps:&[u64]){
+    for item in &mut state.history {
+        if !item.outgoing || item.peer!=peer || !timestamps.contains(&item.timestamp) {continue;}
+        let rank=match item.status.as_str(){"viewed"=>3,"read"=>2,"delivered"=>1,_=>0};
+        let (next,status)=match kind{proto::receipt_message::Type::Delivery=>(1,"delivered"),proto::receipt_message::Type::Read=>(2,"read"),proto::receipt_message::Type::Viewed=>(3,"viewed")};
+        if next>rank{item.status=status.into();}
+    }
+}
+
+async fn flush_delivery_receipts(api:&Api,store:&AccountState,state:&mut ChatState,account:&Account)->Result<(),&'static str>{
+    // Persist the pending list with the ratchet before acknowledging ciphertext;
+    // a reconnect can retry if the process stops before the receipt is sent.
+    let pending=state.pending_delivery_receipts.clone();
+    for (peer,timestamps) in pending {
+        if timestamps.is_empty(){continue;}
+        let content=proto::Content{content:Some(proto::content::Content::ReceiptMessage(proto::ReceiptMessage{
+            r#type:Some(proto::receipt_message::Type::Delivery as i32),timestamp:timestamps.clone(),
+        })),..Default::default()};
+        let payload=crate::messages::pad(&content.encode_to_vec());
+        if send_payload(api,store,state,account,&peer,None,payload,now()?,false).await.is_ok(){
+            state.pending_delivery_receipts.remove(&peer);
+            store.save_chat(state)?;
         }
     }
     Ok(())
@@ -1302,8 +1350,10 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
     });
     emit(json!({"event":"connected","self":account.aci.service_id_string()}));
     history(&state);
+    let mut receipts_tick=tokio::time::interval(std::time::Duration::from_secs(5));
     loop {
         tokio::select! {
+            _=receipts_tick.tick()=>{let _=flush_delivery_receipts(&api,store,&mut state,&account).await;},
             _=profile_refresh.tick()=>{
                 if refresh_profiles(&api,store,&mut state).await{history(&state);}
             },
@@ -1609,6 +1659,7 @@ impl Demo {
             profile_names: BTreeMap::new(),
             profile_attempts: BTreeMap::new(),
             seen: Vec::new(),
+            pending_delivery_receipts: BTreeMap::new(),
             call_notice: None,
             call_signal: None,
         };
@@ -1673,6 +1724,7 @@ impl Demo {
             profile_names: BTreeMap::new(),
             profile_attempts: BTreeMap::new(),
             seen: Vec::new(),
+            pending_delivery_receipts: BTreeMap::new(),
             call_notice: None,
             call_signal: None,
         };
@@ -1806,6 +1858,7 @@ mod tests {
             profile_names: BTreeMap::new(),
             profile_attempts: BTreeMap::new(),
             seen: Vec::new(),
+            pending_delivery_receipts: BTreeMap::new(),
             call_notice: None,
             call_signal: None,
         };
@@ -1984,6 +2037,19 @@ mod tests {
         assert_eq!(decoded.body, "Phone message");
         assert_eq!(decoded.timestamp, 12345);
         assert!(decoded.outgoing);
+    }
+
+    #[tokio::test]
+    async fn receipts_only_update_the_addressed_outgoing_message_and_do_not_regress() {
+        use super::*;
+        let mut demo=Demo::new().await.unwrap();
+        let peer=demo.peer.aci.service_id_string();
+        save_message(&mut demo.state,History{peer:peer.clone(),body:"receipt test".into(),timestamp:987,outgoing:true,status:"sent".into(),attachments:Vec::new()});
+        apply_receipt(&mut demo.state,"another-contact",proto::receipt_message::Type::Delivery,&[987]);
+        assert_eq!(demo.state.history.last().unwrap().status,"sent");
+        apply_receipt(&mut demo.state,&peer,proto::receipt_message::Type::Read,&[987]);
+        apply_receipt(&mut demo.state,&peer,proto::receipt_message::Type::Delivery,&[987]);
+        assert_eq!(demo.state.history.last().unwrap().status,"read");
     }
 
     #[test]
