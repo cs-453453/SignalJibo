@@ -64,6 +64,10 @@ struct ChatState {
     #[serde(skip)]
     typing_notice: Option<Value>,
     #[serde(default)]
+    pinned_peers: BTreeSet<String>,
+    #[serde(default)]
+    archived_peers: BTreeSet<String>,
+    #[serde(default)]
     groups: BTreeMap<String,crate::groups::GroupInfo>,
     #[serde(default)]
     pending_groups: Vec<PendingGroup>,
@@ -252,6 +256,8 @@ async fn load(store: &AccountState, value: &Value) -> Result<ChatState, &'static
         read_receipts_enabled: None,
         typing_indicators_enabled: None,
         typing_notice: None,
+        pinned_peers: BTreeSet::new(),
+        archived_peers: BTreeSet::new(),
         groups: BTreeMap::new(),
         pending_groups: Vec::new(),
         pending_sender_envelopes: Vec::new(),
@@ -502,14 +508,27 @@ fn history(state: &ChatState) {
         "attachments":item.attachments.iter().filter_map(|encoded| decode_pointer(encoded).ok())
             .map(|pointer| json!({"type":pointer.content_type,"size":pointer.size})).collect::<Vec<_>>()
     })).collect();
-    emit(json!({"event":"history", "messages": messages,"contacts":names,"blocked":state.blocked_peers,"typingEnabled":state.typing_indicators_enabled==Some(true)}));
+    emit(json!({"event":"history", "messages": messages,"contacts":names,"blocked":state.blocked_peers,"typingEnabled":state.typing_indicators_enabled==Some(true),"pinned":state.pinned_peers,"archived":state.archived_peers}));
 }
 fn save_message(state: &mut ChatState, item: History) {
     // Bound the local history and keep duplicate delivery records separate.
+    // A new message returns an archived conversation to the main list.
+    state.archived_peers.remove(&item.peer);
     state.history.push(item);
     if state.history.len() > 100 {
         state.history.remove(0);
     }
+}
+fn set_conversation(state:&mut ChatState,peer:&str,action:&str)->Result<(),&'static str>{
+    if !state.history.iter().any(|item|item.peer==peer)&&!state.contacts.contains_key(peer)&&!state.profile_names.contains_key(peer)&&!state.groups.contains_key(peer){return Err("Unknown conversation");}
+    match action{
+        "pin"=>{state.archived_peers.remove(peer);state.pinned_peers.insert(peer.into());},
+        "unpin"=>{state.pinned_peers.remove(peer);},
+        "archive"=>{state.pinned_peers.remove(peer);state.archived_peers.insert(peer.into());},
+        "unarchive"=>{state.archived_peers.remove(peer);},
+        _=>return Err("Invalid conversation action"),
+    }
+    Ok(())
 }
 fn service_id(binary: Option<&[u8]>, text: Option<&str>) -> Option<ServiceId> {
     binary
@@ -1945,6 +1964,14 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                         history(&state);
                     }
                 },
+                Some(request) if request["command"]=="conversation" => {
+                    let result=match (request["peer"].as_str(),request["action"].as_str()){
+                        (Some(peer),Some(action))=>set_conversation(&mut state,peer,action).and_then(|_|store.save_chat(&state)),
+                        _=>Err("Invalid conversation action"),
+                    };
+                    if let Err(message)=result{emit(json!({"event":"error","message":message}));}
+                    history(&state);
+                },
                 Some(request) if request["command"]=="typing" => {
                     if let (Some(peer),Some(started))=(request["peer"].as_str(),request["started"].as_bool()){
                         let _=send_typing(&api,store,&mut state,&account,peer,started).await;
@@ -2207,6 +2234,8 @@ impl Demo {
             read_receipts_enabled: None,
             typing_indicators_enabled: None,
             typing_notice: None,
+            pinned_peers: BTreeSet::new(),
+            archived_peers: BTreeSet::new(),
             groups: BTreeMap::new(),
             pending_groups: Vec::new(),
             pending_sender_envelopes: Vec::new(),
@@ -2284,6 +2313,8 @@ impl Demo {
             read_receipts_enabled: None,
             typing_indicators_enabled: None,
             typing_notice: None,
+            pinned_peers: BTreeSet::new(),
+            archived_peers: BTreeSet::new(),
             groups: BTreeMap::new(),
             pending_groups: Vec::new(),
             pending_sender_envelopes: Vec::new(),
@@ -2430,6 +2461,8 @@ mod tests {
             read_receipts_enabled: None,
             typing_indicators_enabled: None,
             typing_notice: None,
+            pinned_peers: BTreeSet::new(),
+            archived_peers: BTreeSet::new(),
             groups: BTreeMap::new(),
             pending_groups: Vec::new(),
             pending_sender_envelopes: Vec::new(),
@@ -2711,6 +2744,18 @@ mod tests {
         assert_eq!(contacts[1].1,"Second contact");
         blob.pop();
         assert!(parse_contacts(&blob).is_err());
+    }
+
+    #[tokio::test]
+    async fn local_archive_pin_and_new_message_transitions(){
+        use super::*;
+        let mut demo=Demo::new().await.unwrap();let peer=demo.peer.aci.service_id_string();
+        assert!(set_conversation(&mut demo.state,"unknown","pin").is_err());
+        set_conversation(&mut demo.state,&peer,"pin").unwrap();assert!(demo.state.pinned_peers.contains(&peer));
+        set_conversation(&mut demo.state,&peer,"archive").unwrap();assert!(demo.state.archived_peers.contains(&peer));assert!(!demo.state.pinned_peers.contains(&peer));
+        save_message(&mut demo.state,History{peer:peer.clone(),body:"New".into(),timestamp:987,outgoing:false,status:"received".into(),attachments:Vec::new(),details:MessageDetails::default()});
+        assert!(!demo.state.archived_peers.contains(&peer));
+        set_conversation(&mut demo.state,&peer,"pin").unwrap();set_conversation(&mut demo.state,&peer,"unpin").unwrap();assert!(demo.state.pinned_peers.is_empty());
     }
 
     #[tokio::test]

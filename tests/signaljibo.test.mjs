@@ -20,8 +20,8 @@ function setup(media) {
         const operation = {mode, event, cancelled: false}; accountEvents.push(operation);
         return () => {operation.cancelled = true;};
     }, (demo, event) => {
-        const session = {demo, event, messages: [], calls: [], resolutions: [], signals: [], actions:[], typing:[], mediaSetups:0, closed: false}; chats.push(session);
-        return {close() {session.closed = true;}, send(peer, body) {session.messages.push({peer, body});}, call(id,peer,action){session.calls.push({id,peer,action});}, resolve(username){session.resolutions.push(username);},messageAction(value){session.actions.push(value);},typing(peer,started){session.typing.push({peer,started});},mediaSetup(){session.mediaSetups++;},signal(value){session.signals.push(value);}};
+        const session = {demo, event, messages: [], calls: [], resolutions: [], signals: [], actions:[], typing:[], conversations:[], mediaSetups:0, closed: false}; chats.push(session);
+        return {close() {session.closed = true;}, send(peer, body) {session.messages.push({peer, body});}, call(id,peer,action){session.calls.push({id,peer,action});}, resolve(username){session.resolutions.push(username);},messageAction(value){session.actions.push(value);},typing(peer,started){session.typing.push({peer,started});},conversation(peer,action){session.conversations.push({peer,action});},mediaSetup(){session.mediaSetups++;},signal(value){session.signals.push(value);}};
     }, undefined, media);
     return {skill: new Skill(), checks, accountEvents, chats};
 }
@@ -112,7 +112,7 @@ test('Note to self is selected automatically in a newly linked account', () => {
     const self = '01010101-0101-0101-0101-010101010101';
     chat.event({event:'history',messages:[],contacts:{[self]:'Note to self'}});
     assert.equal(skill.peer,self);
-    assert.equal(skill.view.getComponentById('chPeer').text,'Note to self');
+    assert.equal(skill.view.getComponentById('chPeer').text,'Note to self ›');
     skill.view.getComponentById('chCompose').action.data.callback();
     skill.typeKey('h'); skill.typeKey('i'); skill.finishKeyboard();
     assert.deepEqual(chat.messages,[{peer:self,body:'hi'}]);
@@ -160,7 +160,7 @@ test('username lookup displays a friendly contact and selects the resolved recip
     chat.event({event:'resolved',peer,username:'alex.01'});
     chat.event({event:'history',messages:[],contacts:{[peer]:'alex.01'}});
     assert.equal(skill.peer,peer);
-    assert.equal(skill.view.getComponentById('chPeer').text,'alex.01');
+    assert.equal(skill.view.getComponentById('chPeer').text,'alex.01 ›');
     assert.match(skill.view.getComponentById('chContactLabel0').text,/alex.01/);
     skill.close();
 });
@@ -320,4 +320,21 @@ test('forwarding requires selecting an unblocked recipient and another send touc
     assert.equal(skill.view.getComponentById('forwardSend').display.visible,true);
     skill.view.getComponentById('forwardSend').action.data.callback();assert.deepEqual(chat.messages,[{peer:'sam',body:'Forward this'}]);
     assert.equal(skill.state,'chat');assert.equal(skill.peer,'sam');skill.close();
+});
+
+
+test('conversation options pin, archive and restore chats without removing their messages', () => {
+    const {skill,checks,chats}=setup();skill.open();checks[0].done('passed');skill.startChat(false);
+    const chat=chats[0];const history={event:'history',contacts:{alex:'Alex',sam:'Sam'},messages:[{peer:'alex',body:'One',timestamp:1},{peer:'sam',body:'Two',timestamp:2}]};
+    chat.event(history);assert.deepEqual(skill.peers(),['sam','alex']);
+    skill.selectPeer(1);skill.view.getComponentById('chManage').action.data.callback();assert.equal(skill.state,'conversation');
+    skill.view.getComponentById('conversationPin').action.data.callback();assert.deepEqual(chat.conversations[0],{peer:'alex',action:'pin'});
+    chat.event({...history,pinned:['alex']});assert.deepEqual(skill.peers(),['alex','sam']);
+    skill.manageConversation();skill.view.getComponentById('conversationArchive').action.data.callback();
+    assert.deepEqual(chat.conversations[1],{peer:'alex',action:'archive'});
+    chat.event({...history,archived:['alex']});assert.deepEqual(skill.peers(),['sam']);
+    skill.view.getComponentById('chArchive').action.data.callback();assert.equal(skill.peer,'alex');assert.deepEqual(skill.peers(),['alex']);
+    skill.manageConversation();assert.equal(skill.view.getComponentById('conversationArchiveLabel').text,'Unarchive chat');
+    skill.view.getComponentById('conversationArchive').action.data.callback();assert.deepEqual(chat.conversations[2],{peer:'alex',action:'unarchive'});
+    chat.event(history);assert.deepEqual(skill.peers(),[]);skill.toggleArchive();assert.deepEqual(skill.peers(),['sam','alex']);assert.equal(skill.history.length,2);skill.close();
 });
