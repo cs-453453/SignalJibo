@@ -338,3 +338,15 @@ test('conversation options pin, archive and restore chats without removing their
     skill.view.getComponentById('conversationArchive').action.data.callback();assert.deepEqual(chat.conversations[2],{peer:'alex',action:'unarchive'});
     chat.event(history);assert.deepEqual(skill.peers(),[]);skill.toggleArchive();assert.deepEqual(skill.peers(),['sam','alex']);assert.equal(skill.history.length,2);skill.close();
 });
+
+test('voice message preview uses the same seek and play controls without fullscreen', () => {
+    const {skill,checks}=setup();skill.open();checks[0].done('passed');
+    skill.state='attachment';skill.attachmentPreview={type:'audio/mpeg'};
+    const element={duration:10,currentTime:0,paused:true,ended:false,pause(){this.paused=true;},play(){this.paused=false;}};
+    skill.attachmentElement=element;skill.render();
+    assert.equal(skill.view.getComponentById('attachmentTitle').text,'Voice message');
+    assert.equal(skill.view.getComponentById('playerFullscreen').display.visible,false);
+    skill.view.getComponentById('playerPlay').action.data.callback();assert.equal(element.paused,false);
+    skill.view.getComponentById('playerSeek10').action.data.callback();assert.equal(element.currentTime,5);
+    skill.cancelAttachment();assert.equal(element.paused,true);skill.close();
+});

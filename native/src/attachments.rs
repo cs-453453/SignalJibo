@@ -25,6 +25,7 @@ pub fn kind(content_type: &str) -> Option<&'static str> {
     match content_type {
         "image/jpeg" | "image/png" | "image/gif" | "image/webp" => Some("Photo"),
         "video/mp4" | "video/webm" | "video/quicktime" => Some("Video"),
+        "audio/mpeg" | "audio/mp3" | "audio/aac" | "audio/mp4" | "audio/ogg" | "audio/webm" | "audio/wav" | "audio/x-wav" => Some("Audio"),
         _ => None,
     }
 }

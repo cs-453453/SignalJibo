@@ -12,7 +12,29 @@ STORE = ROOT / 'signaljibo-store'
 MAX_ZIP, MAX_EXPANDED, MAX_ENTRIES = 32 * 1024 * 1024, 64 * 1024 * 1024, 1024
 
 
-def package(binary, output, provenance, media=None, release_version=None, media_license=None):
+def legacy_lame(desktop):
+    source=desktop / 'packages/lame/wrapper.mjs'
+    wrapper=source.read_text()
+    replacements={
+        'import.meta.url': '""',
+        'export default Module;': 'module.exports=Module;',
+        'class ExitStatus{name="ExitStatus";constructor(status){': 'class ExitStatus{constructor(status){this.name="ExitStatus";',
+        'wasmBinaryFile??=findWasmBinary();': 'if(wasmBinaryFile==null)wasmBinaryFile=findWasmBinary();',
+        'Module["onAbort"]?.(what);': 'if(Module["onAbort"])Module["onAbort"](what);',
+        'readyPromiseReject?.(e);': 'if(readyPromiseReject)readyPromiseReject(e);',
+        'Module["onExit"]?.(code);': 'if(Module["onExit"])Module["onExit"](code);',
+        'readyPromiseResolve?.(Module);': 'if(readyPromiseResolve)readyPromiseResolve(Module);',
+        'Module["onRuntimeInitialized"]?.();': 'if(Module["onRuntimeInitialized"])Module["onRuntimeInitialized"]();',
+    }
+    for modern,legacy in replacements.items():
+        if wrapper.count(modern)!=1:
+            raise ValueError('Signal LAME wrapper compatibility changed: '+modern)
+        wrapper=wrapper.replace(modern,legacy,1)
+    return ('// Adapted from Signal Desktop packages/lame/wrapper.mjs (AGPL-3.0-only).\n'
+            'var globalThis=typeof global!=="undefined"?global:window;\n'+wrapper).encode()
+
+
+def package(binary, output, provenance, media=None, release_version=None, media_license=None, desktop=None):
     manifest = json.loads((STORE / 'manifest.json').read_text())
     metadata = json.loads((SKILL / 'package.json').read_text())
     if metadata['version'] != manifest['version']:
@@ -39,6 +61,12 @@ def package(binary, output, provenance, media=None, release_version=None, media_
         for file in (ROOT/"media-native").rglob("*"):
             if file.is_file() and "target" not in file.parts:
                 entries[f"signaljibo/media-source/{file.relative_to(ROOT/'media-native').as_posix()}"]=file.read_bytes()
+    if desktop is not None:
+        entries['signaljibo/vendor/signal-lame.js']=legacy_lame(desktop)
+        entries['signaljibo/licenses/Signal-LAME-LICENSE.txt']=(desktop/'packages/lame/LICENSE').read_bytes()
+        entries['signaljibo/licenses/Signal-LAME-acknowledgments.md']=(desktop/'packages/lame/dist/acknowledgments.md').read_bytes()
+        if 'microphone' not in manifest['permissions']:
+            manifest['permissions'].append('microphone')
     entries["manifest.json"]=json.dumps(manifest,indent=2).encode()
     entries["signaljibo/package.json"]=json.dumps(metadata,indent=2).encode()
     entries['signaljibo/bin/signaljibo-native'] = data
@@ -73,6 +101,7 @@ if __name__ == '__main__':
     parser.add_argument('--release-version',help='SemVer derived from the matching Signal release')
     parser.add_argument('--media', type=Path, help='Verified ARMv7 RingRTC media executable')
     parser.add_argument('--media-license', type=Path, help='Exact WebRTC archive license notice')
+    parser.add_argument('--desktop', type=Path, help='Exact Signal Desktop checkout for its LAME voice encoder')
     parser.add_argument('--output', type=Path, default=ROOT / 'dist/SignalJibo-dev.zip')
     args = parser.parse_args()
-    package(args.native, args.output, args.provenance, args.media, args.release_version, args.media_license)
+    package(args.native, args.output, args.provenance, args.media, args.release_version, args.media_license, args.desktop)

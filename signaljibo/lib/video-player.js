@@ -7,7 +7,7 @@ function duration(element){
     if(!element)return 0;
     if(isFinite(element.duration)&&element.duration>0)return element.duration;
     try{if(element.seekable&&element.seekable.length){var end=element.seekable.end(element.seekable.length-1);if(isFinite(end)&&end>0)return end;}}catch(_){}
-    return 0;
+    return isFinite(element.signalJiboDuration)&&element.signalJiboDuration>0?element.signalJiboDuration:0;
 }
 function clock(seconds){
     seconds=Math.max(0,Math.floor(isFinite(seconds)?seconds:0));
@@ -54,6 +54,8 @@ function render(self){
     set('playerPlayLabel',element&&element.ended?'Replay':element&&element.paused?'Play':'Pause');
     set('playerTime',clock(element&&element.currentTime)+' / '+(total?clock(total):'–:––'));
     set('playerFullscreenLabel',self.attachmentFullscreen?'Exit fullscreen':'Fullscreen');
+    var video=self.attachmentPreview&&self.attachmentPreview.type.indexOf('video/')===0;
+    ['playerFullscreen','playerFullscreenLabel'].forEach(function(id){self.show(id,video);});
     var send=!self.attachmentItem,next=!!(self.attachmentItem&&self.attachmentItem.attachments.length>1);
     ['playerSend','playerSendLabel'].forEach(function(id){self.show(id,send);});
     ['playerNext','playerNextLabel'].forEach(function(id){self.show(id,next);});

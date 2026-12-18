@@ -1132,7 +1132,7 @@ fn describe_data(data: proto::DataMessage) -> Option<(String,u64,Vec<String>,Mes
             && pointer.digest.as_ref().is_some_and(|digest|digest.len()==32)
     }).take(8).collect();
     if wrappers.is_empty(){return None;}
-    let label=wrappers.iter().filter_map(|a|a.content_type.as_deref().and_then(crate::attachments::kind)).collect::<Vec<_>>().join(", ");
+    let label=wrappers.iter().filter_map(|a|{if a.content_type.as_deref().is_some_and(|kind|kind.starts_with("audio/"))&&a.flags.unwrap_or_default()&proto::attachment_pointer::Flags::VoiceMessage as u32!=0{Some("Voice message")}else{a.content_type.as_deref().and_then(crate::attachments::kind)}}).collect::<Vec<_>>().join(", ");
     let body=data.body.filter(|value|!value.trim().is_empty()).map(|caption|format!("{label}: {caption}")).unwrap_or(label);
     let encoded=wrappers.into_iter().map(|p| STANDARD.encode(p.encode_to_vec())).collect();
     Some((body,timestamp,encoded,details))
@@ -1553,7 +1553,7 @@ async fn send_message_action(api:&Api,store:&AccountState,state:&mut ChatState,a
     store.save_chat(state)
 }
 
-async fn send_attachment(api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,peer:&str,content_type:&str,name:&str)->Result<(),&'static str>{
+async fn send_attachment(api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,peer:&str,content_type:&str,name:&str,duration:Option<f64>)->Result<(),&'static str>{
     check_contact_timer(state,peer)?;
     let label=crate::attachments::kind(content_type).ok_or("Unsupported attachment type")?;
     if ServiceId::parse_from_service_id_string(peer).is_none(){return Err("Invalid attachment recipient");}
@@ -1563,7 +1563,11 @@ async fn send_attachment(api:&Api,store:&AccountState,state:&mut ChatState,accou
     let form=api.get_upload_form(ciphertext.len() as u64).await.map_err(|_| "Could not get Signal upload form")?;
     let (cdn,cdn_key)=crate::attachments::upload(form,ciphertext).await?;
     let timestamp=now()?;
+    let voice=content_type=="audio/mpeg"&&duration.is_some_and(|duration|duration.is_finite()&&duration>0.0&&duration<=30.0);
+    let label=if voice{"Voice message"}else{label};
     let pointer=proto::AttachmentPointer{
+        flags:if voice{Some(proto::attachment_pointer::Flags::VoiceMessage as u32)}else{None},
+        audio_duration_seconds:if voice{duration.map(|duration|duration as f32)}else{None},
         attachment_identifier:Some(proto::attachment_pointer::AttachmentIdentifier::CdnKey(cdn_key)),
         cdn_number:Some(cdn),key:Some(key),digest:Some(digest),size:Some(size),content_type:Some(content_type.into()),
         upload_timestamp:Some(timestamp),..Default::default()
@@ -1931,7 +1935,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                 },
                 Some(request) if request["command"]=="sendAttachment" => {
                     let result=match (request["peer"].as_str(),request["type"].as_str(),request["file"].as_str()){
-                        (Some(peer),Some(kind),Some(file))=>send_attachment(&api,store,&mut state,&account,peer,kind,file).await,
+                        (Some(peer),Some(kind),Some(file))=>send_attachment(&api,store,&mut state,&account,peer,kind,file,request["duration"].as_f64()).await,
                         _=>Err("Invalid attachment request"),
                     };
                     if let Err(message)=result{emit(json!({"event":"error","message":message}));}
@@ -1947,7 +1951,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                         let kind=pointer.content_type.as_deref().ok_or("Missing attachment type")?;
                         let raw=crate::attachments::download(&pointer).await?;
                         let file=store.write_attachment(&raw)?;
-                        emit(json!({"event":"attachment","file":file,"type":kind,"peer":peer,"timestamp":time,"index":index}));
+                        emit(json!({"event":"attachment","file":file,"type":kind,"peer":peer,"timestamp":time,"index":index,"duration":pointer.audio_duration_seconds}));
                         Ok::<(),&'static str>(())
                     }.await;
                     if let Err(message)=result{emit(json!({"event":"error","message":message}));}

@@ -69,7 +69,7 @@ function create(root, launch) {
                 messageAction:function(value){if(child)child.messageAction(value);},
                 markRead:function(peer){if(child)child.markRead(peer);},
                 syncContacts:function(){if(child)child.syncContacts();},
-                sendAttachment:function(peer,type,file){if(child)child.sendAttachment(peer,type,file);else require('./attachments').discard(file);},
+                sendAttachment:function(peer,type,file,duration){if(child)child.sendAttachment(peer,type,file,duration);else require('./attachments').discard(file);},
                 openAttachment:function(peer,time,index){if(child)child.openAttachment(peer,time,index);},
                 mediaSetup:function(){if(child)child.mediaSetup();},
                 signal:function(value){if(child)child.signal(value);},

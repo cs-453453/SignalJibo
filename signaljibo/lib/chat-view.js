@@ -3,7 +3,7 @@
 // Native BEam text-chat view. A synthetic session is always labelled as such.
 var bubbles=require('./bubbles');
 var KEYS = ['1234567890','qwertyuiop','asdfghjkl-','zxcvbnm:.?'];
-var NAMES = ['chTitle','chNotice','chPeer','chManage','chArchive','chArchiveLabel','chDraft','chBack','chNew','chSearch','chSearchLabel','chSync','chSyncLabel','chCompose','chOlder','chNewer','chHistoryOlder','chHistoryOlderLabel','chHistoryNewer','chHistoryNewerLabel','chPage','chBackLabel','chPhoto','chPhotoLabel','chClip','chClipLabel','chVoiceCall','chVoiceCallLabel','chVideoCall','chVideoCallLabel','chBackground','chBackgroundLabel','chTestCall','chTestCallLabel','chNewLabel','chComposeLabel','chOlderLabel','chNewerLabel'];
+var NAMES = ['chTitle','chNotice','chPeer','chManage','chArchive','chArchiveLabel','chDraft','chBack','chNew','chSearch','chSearchLabel','chSync','chSyncLabel','chCompose','chOlder','chNewer','chHistoryOlder','chHistoryOlderLabel','chHistoryNewer','chHistoryNewerLabel','chPage','chBackLabel','chPhoto','chPhotoLabel','chClip','chClipLabel','chVoiceNote','chVoiceNoteLabel','chVoiceCall','chVoiceCallLabel','chVideoCall','chVideoCallLabel','chBackground','chBackgroundLabel','chTestCall','chTestCallLabel','chNewLabel','chComposeLabel','chOlderLabel','chNewerLabel'];
 for(var i=0;i<4;i++){NAMES.push('chContact'+i,'chContactLabel'+i);}
 for(var i=0;i<5;i++){NAMES.push('chLine'+i,'chItem'+i);}
 var KEY_NAMES=['keyTitle','keyText','keyDone','keyCancel','keyErase','keySpace','keyShift','keyDoneLabel','keyCancelLabel','keyEraseLabel','keySpaceLabel','keyShiftLabel'];
@@ -38,10 +38,11 @@ module.exports={
         touch('chSync','Sync contacts',35,102,365,45,function(){if(self.chatSession&&self.chatSession.syncContacts)self.chatSession.syncContacts();},'#25F2FB');
         touch('chNew','New chat',35,620,165,70,function(){self.beginKeyboard('peer');},'#25F2FB');
         touch('chSearch','Search',205,620,185,70,function(){if(self.searchQuery)self.clearSearch();else self.beginKeyboard('search');},'#25F2FB');
-        touch('chCompose','Write message',435,620,340,70,function(){self.beginKeyboard('body');},'#25F2FB');
-        touch('chPhoto','Photo',775,620,115,70,function(){self.captureAttachment(false);},'#25F2FB');
-        touch('chClip','Clip',890,620,115,70,function(){self.captureAttachment(true);},'#25F2FB');
-        touch('chBack','Back',1015,620,210,70,function(){self.back();},'#BBC6CA');
+        touch('chCompose','Write message',435,620,285,70,function(){self.beginKeyboard('body');},'#25F2FB');
+        touch('chPhoto','Photo',720,620,100,70,function(){self.captureAttachment(false);},'#25F2FB');
+        touch('chClip','Clip',820,620,100,70,function(){self.captureAttachment(true);},'#25F2FB');
+        touch('chVoiceNote','Voice',920,620,125,70,function(){self.captureVoiceNote();},'#25F2FB');
+        touch('chBack','Back',1045,620,180,70,function(){self.back();},'#BBC6CA');
         text('keyTitle','Write a message',640,54,46,1100);text('keyText',' ',640,137,38,1160,'#25F2FB');
         for(var r=0;r<4;r++)for(var c=0;c<10;c++)(function(r,c){var id='key'+r+c;area(id,50+c*118,190+r*91,110,83,function(){self.typeKey(KEYS[r].charAt(c));});text('keyLabel'+r+c,KEYS[r].charAt(c),105+c*118,232+r*91,40,95);})(r,c);
         touch('keyShift','Shift',40,581,200,90,function(){self.upper=!self.upper;self.render();},'#BBC6CA');
@@ -85,6 +86,7 @@ module.exports={
         self.show('chHistoryOlder',earlier);self.show('chHistoryOlderLabel',earlier);self.show('chHistoryNewer',later);self.show('chHistoryNewerLabel',later);
         self.show('chPhoto',!self.demo&&!!self.peer&&!blocked&&!isGroup);self.show('chPhotoLabel',!self.demo&&!!self.peer&&!blocked&&!isGroup);
         self.show('chClip',!self.demo&&!!self.peer&&self.canRecordVideo&&!blocked&&!isGroup);self.show('chClipLabel',!self.demo&&!!self.peer&&self.canRecordVideo&&!blocked&&!isGroup);
+        self.show('chVoiceNote',!self.demo&&!!self.peer&&self.canRecordVoice&&!blocked&&!isGroup);self.show('chVoiceNoteLabel',!self.demo&&!!self.peer&&self.canRecordVoice&&!blocked&&!isGroup);
         for(i=0;i<5;i++){var item=visible[i],hasMedia=!!(item&&item.attachments&&item.attachments.length);self.show('chItem'+i,!!item);self.show('chLine'+i,!canvas);set('chLine'+i,item?cut((item.outgoing?'You: ':'Them: ')+item.body+(hasMedia?' · Tap to open':'')+((item.status==='unknown'||item.status==='sending')?' (unconfirmed)':item.status==='delivered'?' ✓':item.status==='read'||item.status==='viewed'?' ✓✓':''),49):' ');}
         set('chDraft',blocked?'Contact blocked on Signal':self.peer?(self.typingPeers&&self.typingPeers[self.peer]>Date.now()?'Typing…':visible.length?'':'Start a conversation'):'Choose a conversation');
         self.show('chCompose',!!self.peer&&!blocked);self.show('chComposeLabel',!!self.peer&&!blocked);

@@ -214,6 +214,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: signalapp/Signal-Desktop
+          ref: refs/tags/${{ matrix.release.tag }}
+          path: upstream-desktop
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: signaljibo-${{ matrix.release.tag }}-armv7-compatibility
@@ -222,6 +228,9 @@ jobs:
         with:
           name: signaljibo-${{ matrix.release.tag }}-armv7-media
           path: media-dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 6.17.1
       - name: Package the release-matched standalone client
         env:
           SIGNAL_TAG: ${{ matrix.release.tag }}
@@ -231,7 +240,14 @@ jobs:
           jq --arg ringrtcCommit "$(cat media-dist/ringrtc-commit.txt)" --arg webrtcCommit "$(cat media-dist/webrtc-commit.txt)" \
             '. + {ringrtcCommit:$ringrtcCommit,webrtcCommit:$webrtcCommit}' dist/upstream.json > dist/upstream.tmp
           mv dist/upstream.tmp dist/upstream.json
-          python3 tools/package-signaljibo.py --native dist/signaljibo-native --provenance dist/upstream.json --media media-dist/signaljibo-media --media-license media-dist/LICENSE.md --release-version "$version"
+          python3 tools/package-signaljibo.py --native dist/signaljibo-native --provenance dist/upstream.json --media media-dist/signaljibo-media --media-license media-dist/LICENSE.md --desktop upstream-desktop --release-version "$version"
+          python3 - "$RUNNER_TEMP/signal-lame.js" <<'PY2'
+          import sys,zipfile
+          from pathlib import Path
+          with zipfile.ZipFile("dist/SignalJibo-dev.zip") as archive:
+              Path(sys.argv[1]).write_bytes(archive.read("signaljibo/vendor/signal-lame.js"))
+          PY2
+          node tools/verify-voice-encoder.js "$RUNNER_TEMP/signal-lame.js"
           cp media-dist/media-versions.txt dist/
           cp media-dist/LICENSE.md dist/webrtc-LICENSE.md
       - uses: actions/upload-artifact@v4

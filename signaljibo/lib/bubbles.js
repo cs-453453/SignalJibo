@@ -64,7 +64,7 @@ function paint(canvas,items,canCompose){
         var footer=[time(item),item.outgoing?status(item):'',item.edited?'Edited':'',item.reactions&&item.reactions.slice(0,4).join(' ')].filter(Boolean).join(' · ');
         if(footer){ctx.font='17px "Proxima Nova Soft", Arial, sans-serif';ctx.fillStyle='#536479';ctx.textAlign=item.outgoing?'right':'left';ctx.fillText(footer,item.outgoing?WIDTH-22:22,y+h+10);}
     });
-    if(canCompose){ctx.strokeStyle='#596674';ctx.lineWidth=2;rounded(ctx,15,435,340,64,28);ctx.stroke();}
+    if(canCompose){ctx.strokeStyle='#596674';ctx.lineWidth=2;rounded(ctx,15,435,285,64,28);ctx.stroke();}
 }
 function draw(self,items,canCompose){
     if(!self.view||!self.view.stage||!global.PIXI||typeof document==='undefined')return false;
