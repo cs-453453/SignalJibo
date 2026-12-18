@@ -52,8 +52,21 @@ jobs:
           git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
           echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
           df -h .
+      - name: Restore the exact release's WebRTC archive
+        id: webrtc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: upstream-ringrtc/out/signaljibo-armv7
+          key: signaljibo-webrtc-armv7-${{ steps.ringrtc.outputs.tag }}-${{ hashFiles('tools/build-ringrtc-armv7-webrtc.sh') }}
       - name: Build Signal WebRTC for ARMv7 hard-float
+        if: steps.webrtc-cache.outputs.cache-hit != 'true'
         run: tools/build-ringrtc-armv7-webrtc.sh upstream-ringrtc
+      - name: Cache the exact release's WebRTC archive
+        if: steps.webrtc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: upstream-ringrtc/out/signaljibo-armv7
+          key: ${{ steps.webrtc-cache.outputs.cache-primary-key }}
       - name: Inspect resulting archive
         run: |
           readelf -h upstream-ringrtc/out/signaljibo-armv7/libwebrtc.a > "$RUNNER_TEMP/webrtc-elf.txt"

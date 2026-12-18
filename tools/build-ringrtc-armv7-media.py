@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import runpy
+import shlex
 import shutil
 import subprocess
 
@@ -32,21 +33,31 @@ def build(ringrtc, zig, scratch):
         raise ValueError("Unexpected RingRTC audio backend configuration")
     config.write_text(text.replace(requirement, ''))
 
-    # The upstream Linux linker uses libstdc++. Match Zig's bundled libc++ when
-    # targeting Jibo so the final executable is constrained to glibc 2.17.
+    # Signal's WebRTC archive includes Chromium's own libc++ and libc++abi.
+    # Use its ABI namespace for the small cubeb C++ layer and link it exactly
+    # once, without Zig's competing libc++ runtime.
     source = ringrtc / "src/rust/build.rs"
     text = source.read_text()
     line = 'println!("cargo:rustc-link-lib=stdc++");'
     if text.count(line) != 1:
         raise ValueError("Unexpected RingRTC native C++ runtime configuration")
-    source.write_text(text.replace(line, 'println!("cargo:rustc-link-lib=c++");'))
+    text = text.replace('println!("cargo:rustc-link-lib=webrtc");', 'println!("cargo:rustc-link-lib=static=webrtc");')
+    text = text.replace(line, '')
+    # build.rs executes on the host; use the target OS for linker selection.
+    text = text.replace('if cfg!(target_os = "macos") {', 'if target_os == "macos" {', 1)
+    text = text.replace('else if cfg!(target_os = "windows") {', 'else if target_os == "windows" {', 1)
+    source.write_text(text)
 
     wrapper = runpy.run_path(str(ROOT / "tools/build-signaljibo-arm.py"))["write_wrapper"]
     for name, tool in (("arm-cc","cc"),("arm-cxx","c++"),("arm-ar","ar"),("arm-ranlib","ranlib")):
         wrapper(scratch/name, zig, tool)
+    linker = scratch/"arm-linker"
+    linker.write_text("\n".join([
+        "#!/bin/bash", "set -eu", "args=()", 'for arg in "$@"; do',
+        '  case "$arg" in -lstdc++|-lc++) ;; *) args+=("$arg");; esac',
+        'done', f'exec {shlex.quote(str(scratch/"arm-cxx"))} -nostdlib++ "${{args[@]}}"', ""]))
+    linker.chmod(0o755)
     sysroot = ringrtc / "src/webrtc/src/build/linux/debian_bullseye_armhf-sysroot"
-    if not sysroot.is_dir():
-        raise ValueError("The ARMv7 WebRTC sysroot is unavailable")
     includes=scratch/"media-include"
     includes.mkdir(exist_ok=True)
     alsa=sysroot/"usr/include/alsa"
@@ -65,20 +76,19 @@ def build(ringrtc, zig, scratch):
         *[f'set(CMAKE_{kind} "{scratch / name}")' for kind,name in
           [("C_COMPILER","arm-cc"),("CXX_COMPILER","arm-cxx"),("AR","arm-ar"),("RANLIB","arm-ranlib")]],
         "set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)",
-        f'set(CMAKE_C_FLAGS_INIT "-I{includes}")', f'set(CMAKE_CXX_FLAGS_INIT "-I{includes}")',
+        f'set(CMAKE_C_FLAGS_INIT "-I{includes}")', f'set(CMAKE_CXX_FLAGS_INIT "-I{includes} -D_LIBCPP_ABI_NAMESPACE=__Cr")',
         ""]))
     suffix=TARGET.replace("-","_")
     env=os.environ.copy()
     env.update({
         f"CC_{suffix}":str(scratch/"arm-cc"),f"CXX_{suffix}":str(scratch/"arm-cxx"),
         f"AR_{suffix}":str(scratch/"arm-ar"),f"CMAKE_TOOLCHAIN_FILE_{suffix}":str(toolchain),
-        f"CARGO_TARGET_{suffix.upper()}_LINKER":str(scratch/"arm-cxx"),
+        f"CARGO_TARGET_{suffix.upper()}_LINKER":str(linker),
         "PKG_CONFIG_ALLOW_CROSS":"1",
-        "PKG_CONFIG_SYSROOT_DIR":str(sysroot),
         "PKG_CONFIG_LIBDIR":str(pkg_config),
         "PKG_CONFIG_PATH":"",
         f"CFLAGS_{suffix}":f"-I{includes}",
-        f"CXXFLAGS_{suffix}":f"-I{includes}",
+        f"CXXFLAGS_{suffix}":f"-I{includes} -D_LIBCPP_ABI_NAMESPACE=__Cr",
         "OUTPUT_DIR":str(ringrtc/"out"),
         "ZIG_GLOBAL_CACHE_DIR":str(scratch/"zig-cache"),
         "ZIG_LOCAL_CACHE_DIR":str(scratch/"zig-local-cache"),
