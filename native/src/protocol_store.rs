@@ -7,7 +7,7 @@ use libsignal_protocol::{
     self as signal, Direction, GenericSignedPreKey, IdentityChange, IdentityKey, IdentityKeyPair,
     IdentityKeyStore, KyberPreKeyId, KyberPreKeyRecord, KyberPreKeyStore, PreKeyId, PreKeyRecord,
     PreKeyStore, ProtocolAddress, PublicKey, SessionRecord, SessionStore, SignalProtocolError,
-    SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore,
+    SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore, SenderKeyRecord, SenderKeyStore,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -217,10 +217,28 @@ impl KyberPreKeyStore for KyberKeys {
     }
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct SenderKeys(BTreeMap<String,String>);
+
+#[async_trait(?Send)]
+impl SenderKeyStore for SenderKeys {
+    async fn store_sender_key(&mut self, sender:&ProtocolAddress, distribution_id:uuid::Uuid, record:&SenderKeyRecord)->Result<()>{
+        let key=format!("{}:{}",address_key(sender),distribution_id);
+        self.0.insert(key,STANDARD.encode(record.serialize()?));
+        Ok(())
+    }
+    async fn load_sender_key(&mut self,sender:&ProtocolAddress,distribution_id:uuid::Uuid)->Result<Option<SenderKeyRecord>>{
+        let key=format!("{}:{}",address_key(sender),distribution_id);
+        self.0.get(&key).map(|value|SenderKeyRecord::deserialize(&decode(value)?)).transpose()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProtocolState {
     pub identities: Identities,
     pub sessions: Sessions,
+    #[serde(default)]
+    pub sender_keys: SenderKeys,
     pub prekeys: PreKeys,
     pub signed: SignedKeys,
     pub kyber: KyberKeys,
@@ -244,6 +262,7 @@ impl ProtocolState {
                 known: BTreeMap::new(),
             },
             sessions: Sessions::default(),
+            sender_keys: SenderKeys::default(),
             prekeys: PreKeys::default(),
             signed: SignedKeys::default(),
             next_ec_id: 0,

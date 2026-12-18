@@ -20,8 +20,8 @@ function setup(media) {
         const operation = {mode, event, cancelled: false}; accountEvents.push(operation);
         return () => {operation.cancelled = true;};
     }, (demo, event) => {
-        const session = {demo, event, messages: [], calls: [], resolutions: [], signals: [], mediaSetups:0, closed: false}; chats.push(session);
-        return {close() {session.closed = true;}, send(peer, body) {session.messages.push({peer, body});}, call(id,peer,action){session.calls.push({id,peer,action});}, resolve(username){session.resolutions.push(username);},mediaSetup(){session.mediaSetups++;},signal(value){session.signals.push(value);}};
+        const session = {demo, event, messages: [], calls: [], resolutions: [], signals: [], actions:[], mediaSetups:0, closed: false}; chats.push(session);
+        return {close() {session.closed = true;}, send(peer, body) {session.messages.push({peer, body});}, call(id,peer,action){session.calls.push({id,peer,action});}, resolve(username){session.resolutions.push(username);},messageAction(value){session.actions.push(value);},mediaSetup(){session.mediaSetups++;},signal(value){session.signals.push(value);}};
     }, undefined, media);
     return {skill: new Skill(), checks, accountEvents, chats};
 }
@@ -224,5 +224,24 @@ test('conversation history pages preserve message order and older attachments', 
     assert.match(skill.view.getComponentById('chLine1').text,/Message 1/);
     skill.view.getComponentById('chHistoryNewer').action.data.callback();
     assert.match(skill.view.getComponentById('chLine4').text,/Message 6/);
+    skill.close();
+});
+
+test('message bubbles open details and actions require a deliberate touch', () => {
+    const {skill,checks,chats}=setup();skill.open();checks[0].done('passed');skill.startChat(false);
+    const chat=chats[0],time=Date.now()-1000;
+    chat.event({event:'history',contacts:{alex:'Alex'},messages:[{peer:'alex',body:'Hello there',outgoing:true,timestamp:time}]});
+    skill.view.getComponentById('chItem0').action.data.callback();
+    assert.equal(skill.state,'message');
+    assert.equal(skill.view.getComponentById('msgLine0').text,'Hello there');
+    skill.view.getComponentById('msgDelete').action.data.callback();
+    assert.equal(skill.view.getComponentById('msgDeleteLabel').text,'Confirm delete');
+    assert.equal(chat.actions.length,0);
+    skill.back();assert.equal(skill.confirmDelete,false);
+    skill.view.getComponentById('msgReact1').action.data.callback();
+    assert.deepEqual(chat.actions,[{peer:'alex',timestamp:time,outgoing:true,action:'reaction',emoji:'👍'}]);
+    skill.view.getComponentById('chItem0').action.data.callback();
+    skill.view.getComponentById('msgReply').action.data.callback();skill.typeKey('h');skill.typeKey('i');skill.finishKeyboard();
+    assert.deepEqual(chat.actions[1],{peer:'alex',timestamp:time,outgoing:true,action:'reply',body:'hi'});
     skill.close();
 });

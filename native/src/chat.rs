@@ -21,7 +21,7 @@ use libsignal_net_chat::{
 };
 use libsignal_protocol::IdentityKeyStore;
 use libsignal_protocol::{
-    Aci, CiphertextMessage, DeviceId, GenericSignedPreKey, IdentityKeyPair, KeyPair,
+    Aci, CiphertextMessage, CiphertextMessageType, DeviceId, GenericSignedPreKey, IdentityKeyPair, KeyPair,
     KyberPreKeyRecord, KyberPreKeyStore, PreKeyRecord, PreKeyStore, ProtocolAddress, ServiceId,
     ServiceIdKind, SessionStore, SignedPreKeyRecord, Timestamp, kem, message_decrypt,
     message_encrypt, process_prekey_bundle,
@@ -34,6 +34,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap,BTreeSet},
     io::{BufRead, Write},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
@@ -59,6 +60,14 @@ struct ChatState {
     #[serde(default)]
     read_receipts_enabled: Option<bool>,
     #[serde(default)]
+    groups: BTreeMap<String,crate::groups::GroupInfo>,
+    #[serde(default)]
+    pending_groups: Vec<PendingGroup>,
+    #[serde(default)]
+    pending_sender_envelopes: Vec<(String,u64)>,
+    #[serde(skip)]
+    sender_key_updated: bool,
+    #[serde(default)]
     profile_keys: BTreeMap<String, String>,
     #[serde(default)]
     profile_names: BTreeMap<String, String>,
@@ -72,6 +81,15 @@ struct ChatState {
     #[serde(skip)]
     call_signal: Option<Value>,
 }
+#[derive(Clone,Serialize,Deserialize)]
+struct PendingGroup {
+    id:String,
+    key:String,
+    sender:String,
+    outgoing:bool,
+    revision:u32,
+    payload:String,
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct History {
     peer: String,
@@ -81,6 +99,17 @@ struct History {
     status: String,
     #[serde(default)]
     attachments: Vec<String>,
+    #[serde(default)]
+    details: MessageDetails,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct MessageDetails {
+    sender: Option<String>,
+    quote: Option<String>,
+    reactions: BTreeMap<String,String>,
+    edited_at: Option<u64>,
+    deleted: bool,
 }
 struct Account {
     aci: Aci,
@@ -217,6 +246,10 @@ async fn load(store: &AccountState, value: &Value) -> Result<ChatState, &'static
         contact_expiry: BTreeMap::new(),
         blocked_peers: BTreeSet::new(),
         read_receipts_enabled: None,
+        groups: BTreeMap::new(),
+        pending_groups: Vec::new(),
+        pending_sender_envelopes: Vec::new(),
+        sender_key_updated: false,
         profile_keys: BTreeMap::new(),
         profile_names: BTreeMap::new(),
         profile_attempts: BTreeMap::new(),
@@ -455,8 +488,11 @@ fn emit(value: Value) {
 fn history(state: &ChatState) {
     let mut names = state.profile_names.clone();
     names.extend(state.contacts.clone());
+    names.extend(state.groups.iter().map(|(id,group)|(id.clone(),group.title.clone())));
     let messages: Vec<_> = state.history.iter().map(|item| json!({
         "peer":item.peer,"body":item.body,"timestamp":item.timestamp,"outgoing":item.outgoing,"status":item.status,
+        "sender":item.details.sender.as_ref().and_then(|id|names.get(id).or(Some(id))),"quote":item.details.quote,"reactions":item.details.reactions.values().collect::<Vec<_>>(),
+        "edited":item.details.edited_at.is_some(),"deleted":item.details.deleted,
         "attachments":item.attachments.iter().filter_map(|encoded| decode_pointer(encoded).ok())
             .map(|pointer| json!({"type":pointer.content_type,"size":pointer.size})).collect::<Vec<_>>()
     })).collect();
@@ -538,6 +574,30 @@ async fn receive(
             .filter_map(|s| libsignal_protocol::PublicKey::deserialize(&s).ok())
             .find(|root| cert.validate(root, delivered).unwrap_or(false))
             .ok_or("Untrusted sealed sender certificate")?;
+        if usmc.msg_type().map_err(|_| "Invalid sealed sender type")?==CiphertextMessageType::SenderKey{
+            let peer=cert.sender_uuid().map_err(|_| "Invalid sealed sender")?.to_owned();
+            let device=cert.sender_device_id().map_err(|_| "Invalid sender device")?;
+            if peer==account.aci.service_id_string()&&device==account.device{return Err("Invalid self-sent group envelope");}
+            let remote=ProtocolAddress::new(peer.clone(),device);
+            let identity=libsignal_protocol::IdentityKey::new(cert.key().map_err(|_| "Invalid sender identity")?);
+            protocol.identities.save_identity(&remote,&identity).await.map_err(|_| "Group sender identity changed")?;
+            let plaintext=match libsignal_protocol::group_decrypt(usmc.contents().map_err(|_| "Missing sender-key ciphertext")?,&mut protocol.sender_keys,&remote).await{
+                Ok(plaintext)=>plaintext,
+                Err(libsignal_protocol::SignalProtocolError::NoSenderKeyState{..})=>{
+                    // The distribution may arrive after the encrypted group message.
+                    // Durably queue the ciphertext before acknowledging it.
+                    let encoded=STANDARD.encode(envelope.encode_to_vec());
+                    if encoded.len()>1024*1024{return Err("Group ciphertext exceeds pending message limit");}
+                    if !state.pending_sender_envelopes.iter().any(|(item,_)|item==&encoded){
+                        if state.pending_sender_envelopes.len()>=100{return Err("Group sender-key queue is full");}
+                        state.pending_sender_envelopes.push((encoded,delivered.epoch_millis()));
+                    }
+                    return Ok(());
+                }
+                Err(_)=>return Err("Group ciphertext authentication failed")
+            };
+            (peer,device,plaintext)
+        }else{
         let result = libsignal_protocol::sealed_sender_decrypt(
             data,
             &root,
@@ -554,6 +614,7 @@ async fn receive(
         .await
         .map_err(|_| "Could not decrypt sealed sender message")?;
         (result.sender_uuid, result.device_id, result.message)
+        }
     } else {
         let peer = service_id(
             envelope.source_service_id_binary.as_deref(),
@@ -608,6 +669,16 @@ async fn receive(
             .map_err(|_| "Could not load own identity")?;
         if identity.as_ref() != Some(own.identity_key()) {
             return Err("Unexpected linked-device identity");
+        }
+    }
+    if let Ok(content)=proto::Content::decode(crate::messages::unpad(&plaintext).unwrap_or_default()){
+        if let Some(distribution)=content.sender_key_distribution_message {
+            let sender=ProtocolAddress::new(peer.clone(),remote_device);
+            if let Ok(message)=libsignal_protocol::SenderKeyDistributionMessage::try_from(distribution.as_slice()){
+                libsignal_protocol::process_sender_key_distribution_message(&sender,&message,&mut protocol.sender_keys)
+                    .await.map_err(|_| "Could not store group sender key")?;
+                state.sender_key_updated=true;
+            }
         }
     }
     if state.blocked_peers.contains(&peer) {
@@ -677,13 +748,18 @@ async fn receive(
                         state.contact_expiry.insert(peer.clone(),timer);
                     }
                 }
-                if let Some((body,timestamp,attachments)) = describe_data(data) {
-                    save_message(state, History {peer:peer.clone(),body,timestamp,outgoing:false,status:"received".into(),attachments});
+                if data.group_v2.is_some(){queue_group(state,&peer,false,data);}
+                else if apply_data_modifier(state,&account.aci.service_id_string(),&peer,&peer,&data) { }
+                else if let Some((body,timestamp,attachments,details)) = describe_data(data) {
+                    save_message(state, History {peer:peer.clone(),body,timestamp,outgoing:false,status:"received".into(),attachments,details});
                     if envelope.r#type()==proto::envelope::Type::UnidentifiedSender && peer!=account.aci.service_id_string() {
                         let pending=state.pending_delivery_receipts.entry(peer.clone()).or_default();
                         if !pending.contains(&timestamp) && pending.len()<100 {pending.push(timestamp);}
                     }
                 }
+            }
+            Some(proto::content::Content::EditMessage(edit)) => {
+                apply_edit(state,&account.aci.service_id_string(),&peer,&peer,&edit);
             }
             Some(proto::content::Content::ReceiptMessage(receipt)) => {
                 if let Some(kind)=receipt.r#type.and_then(|kind|proto::receipt_message::Type::try_from(kind).ok()) {
@@ -714,6 +790,27 @@ async fn receive(
         }
     }
     if peer == account.aci.service_id_string() && remote_device != account.device {
+        if let Ok(content)=proto::Content::decode(crate::messages::unpad(&plaintext).unwrap_or_default()){
+            if let Some(proto::content::Content::SyncMessage(sync))=content.content {
+                if let Some(proto::sync_message::Content::Sent(sent))=sync.content.as_ref(){
+                    if let Some(data)=sent.message.as_ref().filter(|data|data.group_v2.is_some()){
+                        queue_group(state,&account.aci.service_id_string(),true,data.clone());
+                    }
+                    if let Some(destination)=service_id(sent.destination_service_id_binary.as_deref(),sent.destination_service_id.as_deref()){
+                        let peer=destination.service_id_string();let own=account.aci.service_id_string();
+                        if let Some(data)=sent.message.as_ref(){apply_data_modifier(state,&own,&peer,&own,data);}
+                        if let Some(edit)=sent.edit_message.as_ref(){apply_edit(state,&own,&peer,&own,edit);}
+                    }
+                }
+                for read in sync.read {
+                    if let (Some(sender),Some(timestamp))=(service_id(read.sender_aci_binary.as_deref(),read.sender_aci.as_deref()),read.timestamp) {
+                        for item in &mut state.history {
+                            if !item.outgoing&&item.peer==sender.service_id_string()&&item.timestamp==timestamp&&item.status=="received" {item.status="read-local".into();}
+                        }
+                    }
+                }
+            }
+        }
         if let Some(item) = decode_sent_sync(&plaintext) {
             if !state
                 .history
@@ -733,6 +830,21 @@ async fn receive(
     Ok(())
 }
 
+async fn retry_sender_envelopes(state:&mut ChatState,account:&Account,store:&AccountState)->Result<(),&'static str>{
+    if !state.sender_key_updated{return Ok(());}
+    state.sender_key_updated=false;
+    let pending=std::mem::take(&mut state.pending_sender_envelopes);
+    for (encoded,time) in pending{
+        let Ok(raw)=STANDARD.decode(&encoded)else{continue;};
+        let mut candidate=state.clone();
+        if receive(&mut candidate,account,&raw,Timestamp::from_epoch_millis(time)).await.is_ok(){
+            *state=candidate;
+        }else{
+            state.pending_sender_envelopes.push((encoded,time));
+        }
+    }
+    store.save_chat(state)
+}
 fn parse_contacts(mut data:&[u8])->Result<Vec<(String,String,Option<u32>)>,&'static str>{
     let mut contacts=Vec::new();
     while !data.is_empty() {
@@ -776,6 +888,51 @@ fn launch_contact_download(state:&ChatState,active:&mut Option<String>,tx:&mpsc:
         let _=tx.send((encoded,result)).await;
     });
 }
+fn queue_group(state:&mut ChatState,sender:&str,outgoing:bool,mut data:proto::DataMessage){
+    let Some(group)=data.group_v2.as_ref()else{return;};
+    let Some(key)=group.master_key.as_deref()else{return;};
+    let Ok(id)=crate::groups::identifier(key)else{return;};
+    let revision=group.revision.unwrap_or(0);
+    let key=STANDARD.encode(key);
+    // Never persist view-once or expiring plaintext pending group membership checks.
+    if data.is_view_once.unwrap_or(false)||data.expire_timer.unwrap_or_default()>0{
+        data.body=None;data.attachments.clear();data.quote=None;data.reaction=None;data.delete=None;
+    }
+    let payload=STANDARD.encode(data.encode_to_vec());
+    if state.pending_groups.iter().any(|item|item.id==id&&item.sender==sender&&item.payload==payload){return;}
+    if state.pending_groups.len()>=100{state.pending_groups.remove(0);}
+    state.pending_groups.push(PendingGroup{id,key,sender:sender.into(),outgoing,revision,payload});
+}
+fn apply_group_messages(state:&mut ChatState,id:&str,info:crate::groups::GroupInfo){
+    let pending=std::mem::take(&mut state.pending_groups);
+    for item in pending{
+        if item.id!=id||item.revision>info.revision{state.pending_groups.push(item);continue;}
+        if info.terminated||!info.members.contains(&item.sender)||info.timer>0||state.blocked_peers.contains(&item.sender){continue;}
+        let Ok(raw)=STANDARD.decode(&item.payload)else{continue;};
+        let Ok(mut data)=proto::DataMessage::decode(raw.as_slice())else{continue;};
+        data.group_v2=None;
+        if let Some((body,timestamp,attachments,mut details))=describe_data(data){
+            if state.history.iter().any(|old|old.peer==id&&old.timestamp==timestamp&&old.outgoing==item.outgoing){continue;}
+            details.sender=Some(item.sender);
+            save_message(state,History{peer:id.into(),body,timestamp,outgoing:item.outgoing,status:if item.outgoing{"sent".into()}else{"received".into()},attachments,details});
+        }
+    }
+    state.groups.insert(id.into(),info);
+}
+type GroupFetchResult=(String,Result<crate::groups::GroupInfo,&'static str>);
+fn launch_group_fetch(state:&ChatState,active:&mut bool,socket:&Arc<ChatConnection>,account:&Account,tx:&mpsc::Sender<GroupFetchResult>){
+    if *active{return;}
+    let Some(pending)=state.pending_groups.first()else{return;};
+    let Some(pni)=account.pni else{return;};
+    let Ok(key)=STANDARD.decode(&pending.key)else{return;};
+    let id=pending.id.clone();let aci=account.aci;let socket=Arc::clone(socket);let tx=tx.clone();
+    *active=true;
+    tokio::spawn(async move{
+        let result=crate::groups::fetch(&socket,aci,pni,&key).await;
+        let _=tx.send((id,result)).await;
+    });
+}
+
 fn blocked_contacts(blocked:proto::sync_message::Blocked)->BTreeSet<String>{
     let binary=blocked.acis_binary.iter().map(Vec::as_slice).chain(blocked.blocked_acis.iter().filter_map(|entry|entry.aci_binary.as_deref()));
     let ids=binary.filter_map(|bytes|ServiceId::parse_from_service_id_binary(bytes)).chain(blocked.acis.iter().filter_map(|id|ServiceId::parse_from_service_id_string(id)));
@@ -815,6 +972,30 @@ fn apply_receipt(state:&mut ChatState,peer:&str,kind:proto::receipt_message::Typ
     }
 }
 
+async fn mark_read(api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,peer:&str)->Result<(),&'static str>{
+    if state.blocked_peers.contains(peer){return Ok(());}
+    let aci=Aci::parse_from_service_id_string(peer).ok_or("Invalid conversation")?;
+    let own=account.aci.service_id_string();
+    if peer==own{return Ok(());}
+    let timestamps:Vec<_>=state.history.iter().filter(|item|!item.outgoing&&item.peer==peer&&item.status=="received").map(|item|item.timestamp).collect();
+    if timestamps.is_empty(){return Ok(());}
+    if state.read_receipts_enabled==Some(true){
+        let receipt=proto::Content{content:Some(proto::content::Content::ReceiptMessage(proto::ReceiptMessage{r#type:Some(proto::receipt_message::Type::Read as i32),timestamp:timestamps.clone()})),..Default::default()};
+        let payload=crate::messages::pad(&receipt.encode_to_vec());
+        send_payload(api,store,state,account,peer,None,payload,now()?,false).await?;
+    }
+    // A read sync shares only the sender/timestamp with our own linked devices.
+    let mut padding=vec![0;rand::rng().random_range(1..=512)];
+    rand::rng().fill(padding.as_mut_slice());
+    let read=timestamps.iter().map(|time|proto::sync_message::Read{sender_aci_binary:Some(aci.service_id_binary()),timestamp:Some(*time),..Default::default()}).collect();
+    let sync=proto::Content{content:Some(proto::content::Content::SyncMessage(proto::SyncMessage{read,padding:Some(padding),..Default::default()})),..Default::default()};
+    send_payload(api,store,state,account,&own,None,crate::messages::pad(&sync.encode_to_vec()),now()?,true).await?;
+    for item in &mut state.history {
+        if !item.outgoing&&item.peer==peer&&timestamps.contains(&item.timestamp){item.status="read-local".into();}
+    }
+    store.save_chat(state)
+}
+
 async fn flush_delivery_receipts(api:&Api,store:&AccountState,state:&mut ChatState,account:&Account)->Result<(),&'static str>{
     // Persist the pending list with the ratchet before acknowledging ciphertext;
     // a reconnect can retry if the process stops before the receipt is sent.
@@ -837,10 +1018,56 @@ fn decode_pointer(encoded: &str) -> Result<proto::AttachmentPointer, &'static st
     let data=STANDARD.decode(encoded).map_err(|_| "Invalid stored attachment")?;
     proto::AttachmentPointer::decode(data.as_slice()).map_err(|_| "Invalid stored attachment")
 }
-fn describe_data(data: proto::DataMessage) -> Option<(String,u64,Vec<String>)> {
+const EDIT_WINDOW_MS:u64=24*60*60*1000;
+
+fn message_details(data:&proto::DataMessage)->MessageDetails {
+    let quote=data.quote.as_ref().and_then(|quote|quote.text.as_ref()).map(|text|text.chars().take(160).collect());
+    MessageDetails{quote,..Default::default()}
+}
+
+fn apply_data_modifier(state:&mut ChatState,own:&str,peer:&str,actor:&str,data:&proto::DataMessage)->bool{
+    if data.reaction.is_none()&&data.delete.is_none(){return false;}
+    if data.group_v2.is_some()||data.is_view_once.unwrap_or(false)||data.expire_timer.unwrap_or(0)>0{return true;}
+    if let Some(reaction)=&data.reaction {
+        if let (Some(author),Some(timestamp),Some(emoji))=(service_id(reaction.target_author_aci_binary.as_deref(),reaction.target_author_aci.as_deref()),reaction.target_sent_timestamp,reaction.emoji.as_deref()) {
+            let author=author.service_id_string();
+            if author!=own&&author!=peer{return true;}
+            if let Some(item)=state.history.iter_mut().find(|item|item.peer==peer&&item.timestamp==timestamp&&item.outgoing==(author==own)&&!item.details.deleted){
+                if reaction.remove.unwrap_or(false){item.details.reactions.remove(actor);}
+                else if !emoji.is_empty()&&emoji.len()<=64{item.details.reactions.insert(actor.into(),emoji.into());}
+            }
+        }
+    }
+    if let Some(delete)=&data.delete {
+        if let (Some(target),Some(time))=(delete.target_sent_timestamp,data.timestamp){
+            if time>=target&&time-target<=EDIT_WINDOW_MS {
+                if let Some(item)=state.history.iter_mut().find(|item|item.peer==peer&&item.timestamp==target&&item.outgoing==(actor==own)){
+                    item.body="Message deleted".into();item.attachments.clear();item.details=MessageDetails{deleted:true,..Default::default()};
+                }
+            }
+        }
+    }
+    true
+}
+
+fn apply_edit(state:&mut ChatState,own:&str,peer:&str,actor:&str,edit:&proto::EditMessage){
+    let (Some(target),Some(data))=(edit.target_sent_timestamp,edit.data_message.as_ref())else{return;};
+    let Some(timestamp)=data.timestamp else{return;};
+    if timestamp<target||timestamp-target>EDIT_WINDOW_MS||data.group_v2.is_some()||data.is_view_once.unwrap_or(false)||data.expire_timer.unwrap_or_default()!=0||!data.attachments.is_empty(){return;}
+    let Some(body)=data.body.as_ref().filter(|body|!body.trim().is_empty()&&body.len()<=2048)else{return;};
+    if let Some(item)=state.history.iter_mut().find(|item|item.peer==peer&&item.timestamp==target&&item.outgoing==(actor==own)&&!item.details.deleted&&item.attachments.is_empty()){
+        if item.details.edited_at.is_none_or(|old|timestamp>old){
+            item.body=body.clone();item.details.edited_at=Some(timestamp);
+        }
+    }
+}
+
+fn describe_data(data: proto::DataMessage) -> Option<(String,u64,Vec<String>,MessageDetails)> {
+    if data.reaction.is_some()||data.delete.is_some(){return None;}
+    let details=message_details(&data);
     if data.attachments.is_empty() {
         let (body,time)=crate::messages::decode_data_text(data).ok()?;
-        return Some((body,time,Vec::new()));
+        return Some((body,time,Vec::new(),details));
     }
     if data.group_v2.is_some() || data.flags.unwrap_or_default()!=0 || data.expire_timer.unwrap_or_default()!=0 || data.is_view_once.unwrap_or_default() {
         return None;
@@ -856,16 +1083,16 @@ fn describe_data(data: proto::DataMessage) -> Option<(String,u64,Vec<String>)> {
     let label=wrappers.iter().filter_map(|a|a.content_type.as_deref().and_then(crate::attachments::kind)).collect::<Vec<_>>().join(", ");
     let body=data.body.filter(|value|!value.trim().is_empty()).map(|caption|format!("{label}: {caption}")).unwrap_or(label);
     let encoded=wrappers.into_iter().map(|p| STANDARD.encode(p.encode_to_vec())).collect();
-    Some((body,timestamp,encoded))
+    Some((body,timestamp,encoded,details))
 }
-fn content_attachments(payload:&[u8])->Vec<String> {
-    let Ok(content)=proto::Content::decode(crate::messages::unpad(payload).unwrap_or_default()) else {return Vec::new();};
+fn outgoing_details(payload:&[u8])->(Vec<String>,MessageDetails) {
+    let Ok(content)=proto::Content::decode(crate::messages::unpad(payload).unwrap_or_default()) else {return Default::default();};
     match content.content {
-        Some(proto::content::Content::DataMessage(data))=>describe_data(data).map(|(_,_,p)|p).unwrap_or_default(),
+        Some(proto::content::Content::DataMessage(data))=>describe_data(data).map(|(_,_,p,d)|(p,d)).unwrap_or_default(),
         Some(proto::content::Content::SyncMessage(sync))=>if let Some(proto::sync_message::Content::Sent(sent))=sync.content{
-            sent.message.and_then(describe_data).map(|(_,_,p)|p).unwrap_or_default()
-        }else{Vec::new()},
-        _=>Vec::new(),
+            sent.message.and_then(describe_data).map(|(_,_,p,d)|(p,d)).unwrap_or_default()
+        }else{Default::default()},
+        _=>Default::default(),
     }
 }
 fn decode_sent_sync(plaintext: &[u8]) -> Option<History> {
@@ -881,7 +1108,7 @@ fn decode_sent_sync(plaintext: &[u8]) -> Option<History> {
         sent.destination_service_id.as_deref(),
     )?
     .service_id_string();
-    let (body, time, attachments) = describe_data(sent.message?)?;
+    let (body, time, attachments, details) = describe_data(sent.message?)?;
     let timestamp = sent.timestamp.filter(|timestamp| *timestamp == time)?;
     Some(History {
         peer,
@@ -890,6 +1117,7 @@ fn decode_sent_sync(plaintext: &[u8]) -> Option<History> {
         outgoing: true,
         status: "sent".into(),
         attachments,
+        details,
     })
 }
 
@@ -903,6 +1131,9 @@ fn sent_sync(peer: &str, body: &str, timestamp: u64) -> Result<Vec<u8>, &'static
 fn sent_sync_data(peer: &str, message: proto::DataMessage, timestamp:u64) -> Result<Vec<u8>, &'static str> {
     let destination=ServiceId::parse_from_service_id_string(peer).ok_or("Invalid synced recipient")?;
     let sent=proto::sync_message::Sent {destination_service_id_binary:Some(destination.service_id_binary()),timestamp:Some(timestamp),message:Some(message),..Default::default()};
+    Ok(encode_sent_sync(sent))
+}
+fn encode_sent_sync(sent:proto::sync_message::Sent)->Vec<u8>{
     let mut rng = rand::rng();
     let padding_len = rng.random_range(1..=512);
     let mut padding = vec![0; padding_len];
@@ -916,7 +1147,7 @@ fn sent_sync_data(peer: &str, message: proto::DataMessage, timestamp:u64) -> Res
         content: Some(proto::content::Content::SyncMessage(sync)),
         ..Default::default()
     };
-    Ok(crate::messages::pad(&content.encode_to_vec()))
+    crate::messages::pad(&content.encode_to_vec())
 }
 
 fn call_notice(
@@ -1179,6 +1410,97 @@ async fn send(
     .await
 }
 
+async fn send_group(socket:&ChatConnection,api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,id:&str,body:&str)->Result<(),&'static str>{
+    if body.trim().is_empty()||body.len()>2048{return Err("Invalid group text");}
+    let old=state.groups.get(id).ok_or("Group membership is unavailable")?;
+    let key=STANDARD.decode(&old.master_key).map_err(|_|"Invalid group key")?;
+    let pni=account.pni.ok_or("Group credentials are unavailable")?;
+    let info=crate::groups::fetch(socket,account.aci,pni,&key).await?;
+    if crate::groups::identifier(&key)?!=id{return Err("Group identifier mismatch");}
+    let own=account.aci.service_id_string();
+    if info.terminated||!info.members.contains(&own)||info.timer>0||info.announcements_only&&!info.admins.contains(&own){return Err("This group does not allow sending this message on Jibo");}
+    let timestamp=now()?;
+    let data=proto::DataMessage{body:Some(body.into()),timestamp:Some(timestamp),profile_key:Some(account.profile_key.to_vec()),
+        group_v2:Some(proto::GroupContextV2{master_key:Some(key),revision:Some(info.revision),group_change:None}),..Default::default()};
+    let recipients:Vec<_>=info.members.iter().filter(|peer|*peer!=&own&&!state.blocked_peers.contains(*peer)).cloned().collect();
+    let mut failed=recipients.len()+1!=info.members.len();
+    state.groups.insert(id.into(),info);
+    save_message(state,History{peer:id.into(),body:body.into(),timestamp,outgoing:true,status:"sending".into(),attachments:Vec::new(),details:MessageDetails{sender:Some(own.clone()),..Default::default()}});
+    store.save_chat(state)?;
+    let payload=crate::messages::pad(&proto::Content{content:Some(proto::content::Content::DataMessage(data.clone())),..Default::default()}.encode_to_vec());
+    // Signal's normal pairwise encryption is also used for group messages
+    // when sender-key distribution cannot be used. Each recipient's devices
+    // receive the authenticated GroupContextV2 with the exact group revision.
+    for peer in recipients{
+        if send_payload(api,store,state,account,&peer,None,payload.clone(),timestamp,false).await.is_err(){failed=true;}
+    }
+    let sync=encode_sent_sync(proto::sync_message::Sent{timestamp:Some(timestamp),message:Some(data),..Default::default()});
+    if send_payload(api,store,state,account,&own,None,sync,timestamp,true).await.is_err(){failed=true;}
+    if let Some(item)=state.history.iter_mut().find(|item|item.peer==id&&item.timestamp==timestamp&&item.outgoing){
+        item.status=if failed{"unknown".into()}else{"sent".into()};
+    }
+    store.save_chat(state)?;
+    if failed{Err("Group message delivery could not be confirmed for every member")}else{Ok(())}
+}
+
+async fn send_message_action(api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,request:&Value)->Result<(),&'static str>{
+    let peer=request["peer"].as_str().ok_or("Missing conversation")?;
+    check_contact_timer(state,peer)?;
+    let target=request["timestamp"].as_u64().ok_or("Missing message timestamp")?;
+    let outgoing=request["outgoing"].as_bool().ok_or("Missing message direction")?;
+    let original=state.history.iter().find(|item|item.peer==peer&&item.timestamp==target&&item.outgoing==outgoing&&!item.details.deleted)
+        .cloned().ok_or("Message is unavailable")?;
+    let destination=ServiceId::parse_from_service_id_string(peer).ok_or("Invalid conversation")?;
+    let own=account.aci.service_id_string();
+    let author=if outgoing{ServiceId::from(account.aci)}else{destination};
+    let timestamp=now()?;
+    let action=request["action"].as_str().ok_or("Missing message action")?;
+    let body=request["body"].as_str().filter(|body|!body.trim().is_empty()&&body.len()<=2048);
+    let mut data=proto::DataMessage{timestamp:Some(timestamp),profile_key:Some(account.profile_key.to_vec()),..Default::default()};
+    let mut edit=None;
+    let mut history_body=None;
+    match action {
+        "reply"=>{
+            let body=body.ok_or("Invalid reply")?;
+            data.body=Some(body.into());history_body=Some(body);
+            let quoted=original.attachments.iter().filter_map(|encoded|decode_pointer(encoded).ok()).map(|pointer|proto::data_message::quote::QuotedAttachment{
+                content_type:pointer.content_type,file_name:pointer.file_name,thumbnail:None,
+            }).collect();
+            data.quote=Some(proto::data_message::Quote{id:Some(target),author_aci_binary:Some(author.service_id_binary()),text:Some(original.body.chars().take(512).collect()),attachments:quoted,..Default::default()});
+        },
+        "reaction"=>{
+            let emoji=request["emoji"].as_str().filter(|value|matches!(*value,"❤️"|"👍"|"👎"|"😂"|"😮"|"😢"|"😡")).ok_or("Unsupported reaction")?;
+            let remove=original.details.reactions.get(&own).is_some_and(|old|old==emoji);
+            data.reaction=Some(proto::data_message::Reaction{emoji:Some(emoji.into()),remove:Some(remove),target_author_aci_binary:Some(author.service_id_binary()),target_sent_timestamp:Some(target),..Default::default()});
+        },
+        "edit"=>{
+            if !outgoing||!original.attachments.is_empty()||timestamp.saturating_sub(target)>EDIT_WINDOW_MS{return Err("Only recent sent text can be edited");}
+            data.body=Some(body.ok_or("Invalid edited message")?.into());
+            edit=Some(proto::EditMessage{target_sent_timestamp:Some(target),data_message:Some(data.clone())});
+        },
+        "delete"=>{
+            if !outgoing||timestamp.saturating_sub(target)>EDIT_WINDOW_MS{return Err("Only recent sent messages can be deleted for everyone");}
+            data.delete=Some(proto::data_message::Delete{target_sent_timestamp:Some(target)});
+        },
+        _=>return Err("Unsupported message action"),
+    }
+    let sync=if let Some(edit)=edit.clone(){
+        encode_sent_sync(proto::sync_message::Sent{destination_service_id_binary:Some(destination.service_id_binary()),timestamp:Some(timestamp),edit_message:Some(edit),..Default::default()})
+    }else{sent_sync_data(peer,data.clone(),timestamp)?};
+    if peer==own{
+        send_payload(api,store,state,account,peer,history_body,sync,timestamp,true).await?;
+    }else{
+        let content=proto::Content{content:Some(match edit.clone(){Some(edit)=>proto::content::Content::EditMessage(edit),None=>proto::content::Content::DataMessage(data.clone())}),..Default::default()};
+        send_payload(api,store,state,account,peer,history_body,crate::messages::pad(&content.encode_to_vec()),timestamp,false).await?;
+        if send_payload(api,store,state,account,&own,None,sync,timestamp,true).await.is_err(){
+            emit(json!({"event":"error","message":"Message action sent; phone history sync unavailable"}));
+        }
+    }
+    if let Some(edit)=edit{apply_edit(state,&own,peer,&own,&edit);}
+    else{apply_data_modifier(state,&own,peer,&own,&data);}
+    store.save_chat(state)
+}
+
 async fn send_attachment(api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,peer:&str,content_type:&str,name:&str)->Result<(),&'static str>{
     check_contact_timer(state,peer)?;
     let label=crate::attachments::kind(content_type).ok_or("Unsupported attachment type")?;
@@ -1358,6 +1680,7 @@ async fn send_payload(
             });
         }
         if let Some(body) = body.filter(|_| attempt == 0) {
+            let (attachments,details)=outgoing_details(&plaintext);
             save_message(
                 &mut candidate,
                 History {
@@ -1366,7 +1689,7 @@ async fn send_payload(
                     timestamp,
                     outgoing: true,
                     status: "sending".into(),
-                    attachments: content_attachments(&plaintext),
+                    attachments,details,
                 },
             );
         }
@@ -1448,6 +1771,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
     }
     store.save_chat(&state)?;
     let (socket, mut events) = connection(&account).await?;
+    let socket=Arc::new(socket);
     let api = Auth(
         socket
             .shared_h2_connection()
@@ -1472,6 +1796,8 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
         }
     });
     emit(json!({"event":"connected","self":account.aci.service_id_string()}));
+    state.sender_key_updated=true;
+    retry_sender_envelopes(&mut state,&account,store).await?;
     history(&state);
     if state.read_receipts_enabled.is_none()||now()?.saturating_sub(state.contact_sync_requested)>24*60*60*1000 {
         let _=request_contacts(&api,store,&mut state,&account).await;
@@ -1480,10 +1806,26 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
     let mut contact_tick=tokio::time::interval(std::time::Duration::from_secs(60));
     let (contact_tx,mut contact_rx)=mpsc::channel(1);
     let mut contact_active=None;
+    let (group_tx,mut group_rx)=mpsc::channel(1);
+    let mut group_active=false;
+    let mut group_tick=tokio::time::interval(std::time::Duration::from_secs(60));
     loop {
         tokio::select! {
             _=receipts_tick.tick()=>{
                 let _=flush_delivery_receipts(&api,store,&mut state,&account).await;
+            },
+            _=group_tick.tick()=>{launch_group_fetch(&state,&mut group_active,&socket,&account,&group_tx);},
+            Some((id,result))=group_rx.recv()=>{
+                group_active=false;
+                match result{
+                    Ok(info)=>{
+                        let before=state.pending_groups.len();
+                        apply_group_messages(&mut state,&id,info);store.save_chat(&state)?;history(&state);
+                        if state.pending_groups.len()<before{launch_group_fetch(&state,&mut group_active,&socket,&account,&group_tx);}
+                    }
+                    Err("Account is not a current group member")=>{state.pending_groups.retain(|item|item.id!=id);state.groups.remove(&id);store.save_chat(&state)?;history(&state);}
+                    Err(_)=>{}
+                }
             },
             _=contact_tick.tick()=>{launch_contact_download(&state,&mut contact_active,&contact_tx);},
             Some((encoded,result))=contact_rx.recv()=>{
@@ -1505,7 +1847,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                 Some(ServerEvent::IncomingMessage{envelope,server_delivery_timestamp,send_ack,..}) => {
                     let mut candidate=state.clone();
                     match receive(&mut candidate,&account,&envelope,server_delivery_timestamp).await.and_then(|_|store.save_chat(&candidate)) {
-                        Ok(()) => { state=candidate; let _=send_ack(http::StatusCode::OK); if let Some(signal)=state.call_signal.take(){emit(signal);} if let Some(notice)=state.call_notice.take(){emit(notice);} history(&state); launch_contact_download(&state,&mut contact_active,&contact_tx); }
+                        Ok(()) => { state=candidate; let _=send_ack(http::StatusCode::OK); if let Some(signal)=state.call_signal.take(){emit(signal);} if let Some(notice)=state.call_notice.take(){emit(notice);} retry_sender_envelopes(&mut state,&account,store).await?; history(&state); launch_contact_download(&state,&mut contact_active,&contact_tx); launch_group_fetch(&state,&mut group_active,&socket,&account,&group_tx); }
                         Err(message) => { let _=send_ack(http::StatusCode::SERVICE_UNAVAILABLE); emit(json!({"event":"error","message":message})); break; }
                     }
                 },
@@ -1514,10 +1856,14 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
             },
             request=command.recv()=> match request {
                 Some(request) if request["command"]=="send" => {
-                    let result=match (request["peer"].as_str(),request["body"].as_str()) { (Some(peer),Some(body)) => send(&api,store,&mut state,&account,peer,body).await, _=>Err("Invalid message") };
+                    let result=match (request["peer"].as_str(),request["body"].as_str()) {
+                        (Some(peer),Some(body)) if peer.starts_with("group:")=>send_group(&socket,&api,store,&mut state,&account,peer,body).await,
+                        (Some(peer),Some(body))=>send(&api,store,&mut state,&account,peer,body).await,
+                        _=>Err("Invalid message")
+                    };
                     match result {
                         Ok(()) => {
-                            if let Some(item)=state.history.last().cloned().filter(|item|item.outgoing && item.peer!=account.aci.service_id_string()){
+                            if let Some(item)=state.history.last().cloned().filter(|item|item.outgoing && item.peer!=account.aci.service_id_string() && !item.peer.starts_with("group:")){
                                 let sync=sent_sync(&item.peer,&item.body,item.timestamp)?;
                                 let own=account.aci.service_id_string();
                                 if send_payload(&api,store,&mut state,&account,&own,None,sync,item.timestamp,true).await.is_err(){
@@ -1551,6 +1897,18 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                         Ok::<(),&'static str>(())
                     }.await;
                     if let Err(message)=result{emit(json!({"event":"error","message":message}));}
+                },
+                Some(request) if request["command"]=="messageAction" => {
+                    if let Err(message)=send_message_action(&api,store,&mut state,&account,&request).await{
+                        emit(json!({"event":"error","message":message}));
+                    }
+                    history(&state);
+                },
+                Some(request) if request["command"]=="markRead" => {
+                    if let Some(peer)=request["peer"].as_str(){
+                        let _=mark_read(&api,store,&mut state,&account,peer).await;
+                        history(&state);
+                    }
                 },
                 Some(request) if request["command"]=="syncContacts" => {
                     match request_contacts(&api,store,&mut state,&account).await {
@@ -1807,6 +2165,10 @@ impl Demo {
             contact_expiry: BTreeMap::new(),
             blocked_peers: BTreeSet::new(),
             read_receipts_enabled: None,
+            groups: BTreeMap::new(),
+            pending_groups: Vec::new(),
+            pending_sender_envelopes: Vec::new(),
+            sender_key_updated: false,
             profile_keys: BTreeMap::new(),
             profile_names: BTreeMap::new(),
             profile_attempts: BTreeMap::new(),
@@ -1824,6 +2186,7 @@ impl Demo {
                 outgoing: false,
                 status: "synthetic".into(),
                 attachments: Vec::new(),
+                details: MessageDetails::default(),
             },
         );
         Ok(Self {
@@ -1877,6 +2240,10 @@ impl Demo {
             contact_expiry: BTreeMap::new(),
             blocked_peers: BTreeSet::new(),
             read_receipts_enabled: None,
+            groups: BTreeMap::new(),
+            pending_groups: Vec::new(),
+            pending_sender_envelopes: Vec::new(),
+            sender_key_updated: false,
             profile_keys: BTreeMap::new(),
             profile_names: BTreeMap::new(),
             profile_attempts: BTreeMap::new(),
@@ -1905,6 +2272,7 @@ impl Demo {
                 outgoing: true,
                 status: "sent".into(),
                 attachments: Vec::new(),
+                details: MessageDetails::default(),
             },
         );
         let reply = synthetic_send(
@@ -2016,6 +2384,10 @@ mod tests {
             contact_expiry: BTreeMap::new(),
             blocked_peers: BTreeSet::new(),
             read_receipts_enabled: None,
+            groups: BTreeMap::new(),
+            pending_groups: Vec::new(),
+            pending_sender_envelopes: Vec::new(),
+            sender_key_updated: false,
             profile_keys: BTreeMap::new(),
             profile_names: BTreeMap::new(),
             profile_attempts: BTreeMap::new(),
@@ -2201,6 +2573,67 @@ mod tests {
         assert!(decoded.outgoing);
     }
 
+    #[tokio::test]
+    async fn sender_key_ratchet_survives_serialization() {
+        use super::*;
+        use crate::protocol_store::SenderKeys;
+        let mut send=SenderKeys::default();
+        let mut receive=SenderKeys::default();
+        let sender=ProtocolAddress::new("02020202-0202-0202-0202-020202020202".into(),DeviceId::new(2).unwrap());
+        let distribution=uuid::Uuid::from_bytes([9;16]);
+        let key=libsignal_protocol::create_sender_key_distribution_message(&sender,distribution,&mut send,&mut rand::rng()).await.unwrap();
+        libsignal_protocol::process_sender_key_distribution_message(&sender,&key,&mut receive).await.unwrap();
+        let serialized=serde_json::to_vec(&receive).unwrap();
+        let mut receive:SenderKeys=serde_json::from_slice(&serialized).unwrap();
+        let encrypted=libsignal_protocol::group_encrypt(&mut send,&sender,distribution,b"Group text fixture",&mut rand::rng()).await.unwrap();
+        assert_eq!(libsignal_protocol::group_decrypt(encrypted.serialized(),&mut receive,&sender).await.unwrap(),b"Group text fixture");
+        assert!(libsignal_protocol::group_decrypt(encrypted.serialized(),&mut receive,&sender).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn group_messages_require_current_authenticated_membership() {
+        use super::*;
+        let mut demo=Demo::new().await.unwrap();
+        let own=demo.account.aci.service_id_string();let peer=demo.peer.aci.service_id_string();
+        let key=[7u8;32];let id=crate::groups::identifier(&key).unwrap();
+        let data=proto::DataMessage{body:Some("Group fixture".into()),timestamp:Some(123),group_v2:Some(proto::GroupContextV2{master_key:Some(key.to_vec()),revision:Some(3),group_change:None}),..Default::default()};
+        queue_group(&mut demo.state,&peer,false,data.clone());
+        queue_group(&mut demo.state,"03030303-0303-0303-0303-030303030303",false,proto::DataMessage{timestamp:Some(124),..data});
+        let info=crate::groups::GroupInfo{master_key:STANDARD.encode(key),title:"Synthetic group".into(),revision:3,members:BTreeSet::from([own,peer]),admins:BTreeSet::new(),timer:0,announcements_only:false,terminated:false};
+        apply_group_messages(&mut demo.state,&id,info);
+        let messages:Vec<_>=demo.state.history.iter().filter(|item|item.peer==id).collect();
+        assert_eq!(messages.len(),1);
+        assert_eq!(messages[0].body,"Group fixture");
+        assert!(demo.state.pending_groups.is_empty());
+    }
+
+    #[tokio::test]
+    async fn message_modifiers_preserve_authorship_and_timestamp() {
+        use super::*;
+        let mut demo=Demo::new().await.unwrap();
+        let own=demo.account.aci.service_id_string();
+        let peer=demo.peer.aci.service_id_string();
+        let timestamp=1000;
+        save_message(&mut demo.state,History{peer:peer.clone(),body:"Original".into(),timestamp,outgoing:true,status:"sent".into(),attachments:Vec::new(),details:MessageDetails::default()});
+        let edit=proto::EditMessage{target_sent_timestamp:Some(timestamp),data_message:Some(proto::DataMessage{timestamp:Some(2000),body:Some("Edited".into()),..Default::default()})};
+        apply_edit(&mut demo.state,&own,&peer,&peer,&edit);
+        assert_eq!(demo.state.history.last().unwrap().body,"Original");
+        apply_edit(&mut demo.state,&own,&peer,&own,&edit);
+        assert_eq!(demo.state.history.last().unwrap().body,"Edited");
+        assert_eq!(demo.state.history.last().unwrap().timestamp,timestamp);
+        let reaction=proto::DataMessage{timestamp:Some(2100),reaction:Some(proto::data_message::Reaction{emoji:Some("👍".into()),target_author_aci_binary:Some(demo.account.aci.service_id_binary()),target_sent_timestamp:Some(timestamp),..Default::default()}),..Default::default()};
+        assert!(apply_data_modifier(&mut demo.state,&own,&peer,&peer,&reaction));
+        assert_eq!(demo.state.history.last().unwrap().details.reactions.get(&peer).map(String::as_str),Some("👍"));
+        let delete=proto::DataMessage{timestamp:Some(2200),delete:Some(proto::data_message::Delete{target_sent_timestamp:Some(timestamp)}),..Default::default()};
+        apply_data_modifier(&mut demo.state,&own,&peer,&peer,&delete);
+        assert!(!demo.state.history.last().unwrap().details.deleted);
+        apply_data_modifier(&mut demo.state,&own,&peer,&own,&delete);
+        assert!(demo.state.history.last().unwrap().details.deleted);
+        assert_eq!(demo.state.history.last().unwrap().body,"Message deleted");
+        apply_edit(&mut demo.state,&own,&peer,&own,&edit);
+        assert_eq!(demo.state.history.last().unwrap().body,"Message deleted");
+    }
+
     #[test]
     fn blocked_sync_normalizes_legacy_and_current_aci_fields() {
         use super::*;
@@ -2240,7 +2673,7 @@ mod tests {
         let mut demo=Demo::new().await.unwrap();
         let peer=demo.peer.aci.service_id_string();
         demo.state.read_receipts_enabled=Some(true);
-        save_message(&mut demo.state,History{peer:peer.clone(),body:"receipt test".into(),timestamp:987,outgoing:true,status:"sent".into(),attachments:Vec::new()});
+        save_message(&mut demo.state,History{peer:peer.clone(),body:"receipt test".into(),timestamp:987,outgoing:true,status:"sent".into(),attachments:Vec::new(),details:MessageDetails::default()});
         apply_receipt(&mut demo.state,"another-contact",proto::receipt_message::Type::Delivery,&[987]);
         assert_eq!(demo.state.history.last().unwrap().status,"sent");
         apply_receipt(&mut demo.state,&peer,proto::receipt_message::Type::Read,&[987]);

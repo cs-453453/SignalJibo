@@ -83,8 +83,12 @@ pub fn decrypt(mut encrypted: Vec<u8>, pointer: &proto::AttachmentPointer) -> Re
 }
 
 async fn request(url: &Url, method: Method, headers: HeaderMap, body: Vec<u8>, maximum: usize) -> Result<(StatusCode, HeaderMap, Vec<u8>), &'static str> {
-    let host = url.host_str().filter(|host| *host == "cdn.signal.org" || *host == "cdn2.signal.org" || *host == "cdn3.signal.org")
-        .ok_or("Unrecognized Signal attachment host")?;
+    https_request(url,method,headers,body,maximum,&["cdn.signal.org","cdn2.signal.org","cdn3.signal.org"]).await
+}
+
+pub(crate) async fn https_request(url: &Url, method: Method, headers: HeaderMap, body: Vec<u8>, maximum: usize, allowed_hosts:&[&str]) -> Result<(StatusCode, HeaderMap, Vec<u8>), &'static str> {
+    let host = url.host_str().filter(|host| allowed_hosts.contains(host))
+        .ok_or("Unrecognized Signal service host")?;
     if url.scheme() != "https" || url.port_or_known_default() != Some(443) || !url.username().is_empty() || url.password().is_some() {
         return Err("Invalid attachment URL");
     }

@@ -33,10 +33,11 @@ def stage(libsignal, native, desktop):
     if destination.exists():
         raise ValueError('Use a fresh libsignal checkout')
     shutil.copytree(native, destination)
-    for schema in ("DeviceMessages.proto", "DeviceName.proto", "SignalService.proto"):
+    for schema in ("DeviceMessages.proto", "DeviceName.proto", "SignalService.proto", "Groups.proto"):
         shutil.copy2(desktop / "protos" / schema, destination / schema)
     production = json.loads((desktop / "config/production.json").read_text())
     (destination / "trust-roots.json").write_text(json.dumps(production["serverTrustRoots"]))
+    (destination / "group-server-params.json").write_text(json.dumps(production["serverPublicParams"]))
     (destination / "cdn-urls.json").write_text(json.dumps([url.rstrip("/") + "/" for url in production["cdn"].values()]))
     manifest.write_text(original.replace(marker, marker + '    "signaljibo-native",\n', 1))
 

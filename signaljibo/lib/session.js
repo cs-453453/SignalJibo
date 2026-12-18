@@ -64,6 +64,8 @@ function create(root, launch) {
             var closed = false;
             return {
                 send: function (peer, body) { if (child) child.send(peer, body); },
+                messageAction:function(value){if(child)child.messageAction(value);},
+                markRead:function(peer){if(child)child.markRead(peer);},
                 syncContacts:function(){if(child)child.syncContacts();},
                 sendAttachment:function(peer,type,file){if(child)child.sendAttachment(peer,type,file);else require('./attachments').discard(file);},
                 openAttachment:function(peer,time,index){if(child)child.openAttachment(peer,time,index);},
