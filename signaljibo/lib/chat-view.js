@@ -33,10 +33,10 @@ module.exports={
         touch('chHistoryNewer','Later',1090,126,150,54,function(){self.pageMessages(-1);},'#25F2FB');
         touch('chVoiceCall','Voice call',35,20,235,65,function(){self.beginMedia(false,false);},'#25F2FB');
         touch('chVideoCall','Video call',990,20,250,65,function(){self.beginMedia(false,true);},'#25F2FB');
-        touch('chNewGroup','New group',275,20,175,65,function(){self.beginKeyboard('groupCreate');},'#25F2FB');
+        touch('chNewGroup','New group',35,100,190,48,function(){self.beginKeyboard('groupCreate');},'#25F2FB');
         touch('chBackground','Test closed call',35,445,365,60,function(){self.testBackgroundCall();},'#25F2FB');
         touch('chTestCall','Test call',35,620,270,70,function(){self.testCall();},'#25F2FB');
-        touch('chSync','Sync contacts',35,102,365,45,function(){if(self.chatSession&&self.chatSession.syncContacts)self.chatSession.syncContacts();},'#25F2FB');
+        touch('chSync','Sync',235,102,155,45,function(){if(self.chatSession&&self.chatSession.syncContacts)self.chatSession.syncContacts();},'#25F2FB');
         touch('chNew','New chat',35,620,165,70,function(){self.beginKeyboard('peer');},'#25F2FB');
         touch('chSearch','Search',205,620,185,70,function(){if(self.searchQuery)self.clearSearch();else self.beginKeyboard('search');},'#25F2FB');
         touch('chCompose','Write message',435,620,285,70,function(){self.beginKeyboard('body');},'#25F2FB');

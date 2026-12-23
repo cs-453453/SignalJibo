@@ -347,6 +347,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                 self.render();
             };
             this.chatSession=backgroundDemo?backgroundTest.attach(receive):chat(demo,receive);
+            this.render();
         }
         captureVoiceNote(){
             if(this.demo||!this.peer||!this.chatSession||!this.canRecordVoice)return;
