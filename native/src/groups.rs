@@ -19,6 +19,8 @@ pub struct GroupInfo {
     pub revision:u32,
     pub members:BTreeSet<String>,
     pub admins:BTreeSet<String>,
+    #[serde(default)]
+    pub pending:BTreeSet<String>,
     pub timer:u32,
     pub announcements_only:bool,
     pub terminated:bool,
@@ -83,7 +85,15 @@ pub fn decode_group(key:&[u8],response:&[u8])->Result<GroupInfo,&'static str>{
         if member.role==proto::member::Role::Administrator as i32{admins.insert(id.clone());}
         members.insert(id);
     }
-    Ok(GroupInfo{master_key:STANDARD.encode(key),title,revision:group.version,members,admins,timer,announcements_only:group.announcements_only,terminated:group.terminated})
+    let mut pending=BTreeSet::new();
+    for invitation in group.members_pending_profile_key {
+        if let Some(member)=invitation.member {
+            let ciphertext:UuidCiphertext=zkgroup::deserialize(&member.user_id).map_err(|_|"Invalid pending member")?;
+            let id=params.decrypt_service_id(ciphertext).map_err(|_|"Pending member authentication failed")?;
+            pending.insert(id.service_id_string());
+        }
+    }
+    Ok(GroupInfo{pending,master_key:STANDARD.encode(key),title,revision:group.version,members,admins,timer,announcements_only:group.announcements_only,terminated:group.terminated})
 }
 
 pub async fn fetch(socket:&ChatConnection,aci:Aci,pni:Pni,key:&[u8])->Result<GroupInfo,&'static str>{
@@ -99,6 +109,86 @@ pub async fn fetch(socket:&ChatConnection,aci:Aci,pni:Pni,key:&[u8])->Result<Gro
     let info=decode_group(key,&body)?;
     if info.terminated||!info.members.contains(&aci.service_id_string()){return Err("Account is not a current group member");}
     Ok(info)
+}
+
+fn server_params()->Result<ServerPublicParams,&'static str>{
+    let encoded:String=serde_json::from_str(include_str!("../group-server-params.json")).map_err(|_|"Invalid group server params")?;
+    zkgroup::deserialize(&STANDARD.decode(encoded).map_err(|_|"Malformed group server params")?).map_err(|_|"Invalid group server params")
+}
+fn random()->[u8;32]{let mut value=[0;32];rand::rng().fill(&mut value);value}
+async fn own_presentation(socket:&ChatConnection,aci:Aci,key:[u8;32],params:GroupSecretParams)->Result<Vec<u8>,&'static str>{
+    let server=server_params()?;
+    let key=zkgroup::profiles::ProfileKey::create(key);
+    let context=server.create_profile_key_credential_request_context(random(),aci,key);
+    let version=String::from_utf8(key.get_profile_key_version(aci).hex_bytes().to_vec()).map_err(|_|"Invalid profile version")?;
+    let path=format!("/v1/profile/{}/{}/{}?credentialType=expiringProfileKey",aci.service_id_string(),version,hex(&zkgroup::serialize(&context.get_request())));
+    let response=socket.send(Request{method:http::Method::GET,path:path.parse().map_err(|_|"Invalid profile route")?,headers:http::HeaderMap::new(),body:None},Duration::from_secs(15)).await.map_err(|_|"Could not request profile credential")?;
+    if !response.status.is_success(){return Err("Signal rejected profile credential request");}
+    let value:Value=serde_json::from_slice(response.body.as_deref().ok_or("Missing profile credential")?).map_err(|_|"Invalid profile response")?;
+    let raw=STANDARD.decode(value["credential"].as_str().ok_or("Profile credential missing")?).map_err(|_|"Malformed profile credential")?;
+    let response:zkgroup::profiles::ExpiringProfileKeyCredentialResponse=zkgroup::deserialize(&raw).map_err(|_|"Invalid profile credential")?;
+    let seconds=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"Invalid clock")?.as_secs();
+    let credential=server.receive_expiring_profile_key_credential(&context,&response,Timestamp::from_epoch_seconds(seconds)).map_err(|_|"Profile credential verification failed")?;
+    Ok(zkgroup::serialize(&server.create_expiring_profile_key_credential_presentation(random(),params,credential)))
+}
+fn title_blob(params:&GroupSecretParams,title:&str)->Result<Vec<u8>,&'static str>{
+    if title.trim().is_empty()||title.chars().count()>120{return Err("Invalid group title");}
+    let blob=proto::GroupAttributeBlob{content:Some(proto::group_attribute_blob::Content::Title(title.trim().into()))};
+    Ok(params.encrypt_blob_with_padding(random(),&blob.encode_to_vec(),20))
+}
+async fn group_request(socket:&ChatConnection,aci:Aci,pni:Pni,params:&GroupSecretParams,method:http::Method,body:Vec<u8>)->Result<Vec<u8>,&'static str>{
+    let mut headers=http::HeaderMap::new();
+    headers.insert(http::header::AUTHORIZATION,credential(socket,aci,pni,params).await?.parse().map_err(|_|"Invalid group authorization")?);
+    headers.insert(http::header::CONTENT_TYPE,"application/x-protobuf".parse().unwrap());
+    let url=url::Url::parse("https://storage.signal.org/v2/groups").unwrap();
+    let (status,_,body)=crate::attachments::https_request(&url,method,headers,body,4*1024*1024,&["storage.signal.org"]).await?;
+    if !status.is_success(){return Err("Signal rejected group update");}Ok(body)
+}
+pub async fn create(socket:&ChatConnection,aci:Aci,pni:Pni,profile_key:[u8;32],title:&str)->Result<GroupInfo,&'static str>{
+    let key=random();let params=GroupSecretParams::derive_from_master_key(GroupMasterKey::new(key));
+    let title=title_blob(&params,title)?;
+    let presentation=own_presentation(socket,aci,profile_key,params).await?;
+    use proto::access_control::AccessRequired;
+    let group=proto::Group{public_key:zkgroup::serialize(&params.get_public_params()),title,access_control:Some(proto::AccessControl{
+        attributes:AccessRequired::Member as i32,members:AccessRequired::Member as i32,add_from_invite_link:AccessRequired::Unsatisfiable as i32,member_label:AccessRequired::Member as i32,
+    }),members:vec![proto::Member{role:proto::member::Role::Administrator as i32,presentation,..Default::default()}],..Default::default()};
+    group_request(socket,aci,pni,&params,http::Method::PUT,group.encode_to_vec()).await?;
+    fetch(socket,aci,pni,&key).await
+}
+
+pub async fn update(socket:&ChatConnection,aci:Aci,pni:Pni,key:&[u8],action:&str,value:&str)->Result<(GroupInfo,Vec<u8>,BTreeSet<String>),&'static str>{
+    let old=fetch(socket,aci,pni,key).await?;
+    let own=aci.service_id_string();
+    if !old.admins.contains(&own){return Err("Only group administrators can manage this group on Jibo");}
+    let params=GroupSecretParams::derive_from_master_key(GroupMasterKey::new(key.try_into().map_err(|_|"Invalid group key")?));
+    use proto::group_change::actions::*;
+    let mut actions=proto::group_change::Actions{version:old.revision.checked_add(1).ok_or("Group revision exhausted")?,..Default::default()};
+    if action=="rename"{actions.modify_title=Some(ModifyTitleAction{title:title_blob(&params,value)?});}
+    else{
+        let target=Aci::parse_from_service_id_string(value).ok_or("Invalid group member")?;
+        if target==aci{return Err("Cannot change your own membership here");}
+        let encrypted=zkgroup::serialize(&params.encrypt_service_id(target.into()));
+        match action{
+            "invite" if !old.members.contains(value)&&!old.pending.contains(value)=>{
+                let timestamp=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"Invalid clock")?.as_millis() as u64;
+                actions.add_members_pending_profile_key.push(AddMemberPendingProfileKeyAction{added:Some(proto::MemberPendingProfileKey{
+                    member:Some(proto::Member{user_id:encrypted,role:proto::member::Role::Default as i32,..Default::default()}),added_by_user_id:zkgroup::serialize(&params.encrypt_service_id(aci.into())),timestamp
+                })});
+            },
+            "remove" if old.members.contains(value)=>actions.delete_members.push(DeleteMemberAction{deleted_user_id:encrypted}),
+            "remove" if old.pending.contains(value)=>actions.delete_members_pending_profile_key.push(DeleteMemberPendingProfileKeyAction{deleted_user_id:encrypted}),
+            "admin" if old.members.contains(value)&&!old.admins.contains(value)=>actions.modify_member_roles.push(ModifyMemberRoleAction{user_id:encrypted,role:proto::member::Role::Administrator as i32}),
+            "member" if old.admins.contains(value)=>actions.modify_member_roles.push(ModifyMemberRoleAction{user_id:encrypted,role:proto::member::Role::Default as i32}),
+            _=>return Err("Invalid group membership change"),
+        }
+    }
+    let response=group_request(socket,aci,pni,&params,http::Method::PATCH,actions.encode_to_vec()).await?;
+    let change=proto::GroupChangeResponse::decode(response.as_slice()).map_err(|_|"Invalid group change response")?.group_change.ok_or("Missing group change")?;
+    server_params()?.verify_signature(&change.actions,change.server_signature.as_slice().try_into().map_err(|_|"Invalid group change signature")?).map_err(|_|"Group change signature invalid")?;
+    let updated=fetch(socket,aci,pni,key).await?;
+    if updated.revision<actions.version{return Err("Group update not yet confirmed");}
+    let recipients=old.members.union(&old.pending).chain(updated.members.union(&updated.pending)).cloned().collect();
+    Ok((updated,change.encode_to_vec(),recipients))
 }
 
 #[cfg(test)]
@@ -117,12 +207,18 @@ mod tests {
             members:vec![proto::Member{user_id:zkgroup::serialize(&params.encrypt_service_id(ServiceId::from(aci))),role:proto::member::Role::Administrator as i32,..Default::default()}],
             ..Default::default()
         };
+        let mut group=group;
+        let invitee=Aci::parse_from_service_id_string("03030303-0303-0303-0303-030303030303").unwrap();
+        group.members_pending_profile_key.push(proto::MemberPendingProfileKey{member:Some(proto::Member{user_id:zkgroup::serialize(&params.encrypt_service_id(invitee.into())),role:proto::member::Role::Default as i32,..Default::default()}),..Default::default()});
         let response=proto::GroupResponse{group:Some(group.clone()),..Default::default()};
         let info=decode_group(&key,&response.encode_to_vec()).unwrap();
         assert_eq!(info.title,"Synthetic group");
         assert_eq!(info.revision,9);
         assert!(info.members.contains(&aci.service_id_string()));
         assert!(info.admins.contains(&aci.service_id_string()));
+        assert!(info.pending.contains(&invitee.service_id_string()));
+        assert!(!info.members.contains(&invitee.service_id_string()));
+        assert!(title_blob(&params," ").is_err());
         assert!(decode_group(&[9;32],&response.encode_to_vec()).is_err());
         let mut corrupt=group;corrupt.title[0]^=1;
         assert!(decode_group(&key,&proto::GroupResponse{group:Some(corrupt),..Default::default()}.encode_to_vec()).is_err());

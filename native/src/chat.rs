@@ -508,7 +508,8 @@ fn history(state: &ChatState) {
         "attachments":item.attachments.iter().filter_map(|encoded| decode_pointer(encoded).ok())
             .map(|pointer| json!({"type":pointer.content_type,"size":pointer.size})).collect::<Vec<_>>()
     })).collect();
-    emit(json!({"event":"history", "messages": messages,"contacts":names,"blocked":state.blocked_peers,"typingEnabled":state.typing_indicators_enabled==Some(true),"pinned":state.pinned_peers,"archived":state.archived_peers}));
+    let groups:BTreeMap<_,_>=state.groups.iter().map(|(id,group)|(id,json!({"members":group.members,"admins":group.admins,"pending":group.pending}))).collect();
+    emit(json!({"groups":groups,"event":"history", "messages": messages,"contacts":names,"blocked":state.blocked_peers,"typingEnabled":state.typing_indicators_enabled==Some(true),"pinned":state.pinned_peers,"archived":state.archived_peers}));
 }
 fn save_message(state: &mut ChatState, item: History) {
     // Bound the local history and keep duplicate delivery records separate.
@@ -1968,6 +1969,45 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                         history(&state);
                     }
                 },
+                Some(request) if request["command"]=="createGroup" => {
+                    let result=async{
+                        let title=request["title"].as_str().ok_or("Missing group title")?;
+                        let pni=account.pni.ok_or("Group credentials unavailable")?;
+                        let info=crate::groups::create(&socket,account.aci,pni,account.profile_key,title).await?;
+                        let key=STANDARD.decode(&info.master_key).map_err(|_|"Invalid group key")?;
+                        let id=crate::groups::identifier(&key)?;
+                        state.groups.insert(id.clone(),info);store.save_chat(&state)?;
+                        let data=proto::DataMessage{timestamp:Some(now()?),group_v2:Some(proto::GroupContextV2{master_key:Some(key),revision:Some(0),group_change:None}),..Default::default()};
+                        let timestamp=data.timestamp.unwrap();
+                        let sync=encode_sent_sync(proto::sync_message::Sent{timestamp:Some(timestamp),message:Some(data),..Default::default()});
+                        let own=account.aci.service_id_string();
+                        if send_payload(&api,store,&mut state,&account,&own,None,sync,timestamp,true).await.is_err(){emit(json!({"event":"error","message":"Group created; linked-device sync unavailable"}));}
+                        emit(json!({"event":"resolved","peer":id,"username":title}));
+                        Ok::<(),&'static str>(())
+                    }.await;
+                    if let Err(message)=result{emit(json!({"event":"error","message":message}));}history(&state);
+                },
+                Some(request) if request["command"]=="manageGroup" => {
+                    let result=async{
+                        let id=request["peer"].as_str().ok_or("Missing group")?;
+                        let action=request["action"].as_str().ok_or("Missing group action")?;
+                        let value=request["value"].as_str().ok_or("Missing group value")?;
+                        let old=state.groups.get(id).ok_or("Group unavailable")?;
+                        let key=STANDARD.decode(&old.master_key).map_err(|_|"Invalid group key")?;
+                        let pni=account.pni.ok_or("Group credentials unavailable")?;
+                        let (info,change,recipients)=crate::groups::update(&socket,account.aci,pni,&key,action,value).await?;
+                        let timestamp=now()?;let own=account.aci.service_id_string();
+                        let data=proto::DataMessage{timestamp:Some(timestamp),group_v2:Some(proto::GroupContextV2{master_key:Some(key),revision:Some(info.revision),group_change:Some(change)}),..Default::default()};
+                        state.groups.insert(id.into(),info);store.save_chat(&state)?;
+                        let payload=crate::messages::pad(&proto::Content{content:Some(proto::content::Content::DataMessage(data.clone())),..Default::default()}.encode_to_vec());
+                        let mut failed=false;
+                        for peer in recipients{if peer!=own&&send_payload(&api,store,&mut state,&account,&peer,None,payload.clone(),timestamp,false).await.is_err(){failed=true;}}
+                        let sync=encode_sent_sync(proto::sync_message::Sent{timestamp:Some(timestamp),message:Some(data),..Default::default()});
+                        if send_payload(&api,store,&mut state,&account,&own,None,sync,timestamp,true).await.is_err(){failed=true;}
+                        if failed{Err("Group updated; some notifications could not be delivered")}else{Ok(())}
+                    }.await;
+                    if let Err(message)=result{emit(json!({"event":"error","message":message}));}history(&state);
+                },
                 Some(request) if request["command"]=="conversation" => {
                     let result=match (request["peer"].as_str(),request["action"].as_str()){
                         (Some(peer),Some(action))=>set_conversation(&mut state,peer,action).and_then(|_|store.save_chat(&state)),
@@ -2682,7 +2722,7 @@ mod tests {
         let data=proto::DataMessage{body:Some("Group fixture".into()),timestamp:Some(123),group_v2:Some(proto::GroupContextV2{master_key:Some(key.to_vec()),revision:Some(3),group_change:None}),..Default::default()};
         queue_group(&mut demo.state,&peer,false,data.clone());
         queue_group(&mut demo.state,"03030303-0303-0303-0303-030303030303",false,proto::DataMessage{timestamp:Some(124),..data});
-        let info=crate::groups::GroupInfo{master_key:STANDARD.encode(key),title:"Synthetic group".into(),revision:3,members:BTreeSet::from([own,peer]),admins:BTreeSet::new(),timer:0,announcements_only:false,terminated:false};
+        let info=crate::groups::GroupInfo{master_key:STANDARD.encode(key),title:"Synthetic group".into(),revision:3,members:BTreeSet::from([own,peer]),admins:BTreeSet::new(),pending:BTreeSet::new(),timer:0,announcements_only:false,terminated:false};
         apply_group_messages(&mut demo.state,&id,info);
         let messages:Vec<_>=demo.state.history.iter().filter(|item|item.peer==id).collect();
         assert_eq!(messages.len(),1);

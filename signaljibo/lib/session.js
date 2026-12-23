@@ -64,6 +64,8 @@ function create(root, launch) {
             var closed = false;
             return {
                 send: function (peer, body) { if (child) child.send(peer, body); },
+                createGroup:function(title){if(child)child.createGroup(title);},
+                manageGroup:function(peer,action,value){if(child)child.manageGroup(peer,action,value);},
                 conversation:function(peer,action){if(child)child.conversation(peer,action);},
                 typing:function(peer,started){if(child)child.typing(peer,started);},
                 messageAction:function(value){if(child)child.messageAction(value);},
