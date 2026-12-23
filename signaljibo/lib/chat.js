@@ -23,7 +23,7 @@ module.exports = function (root, demo, receive) {
             if (line.length>1024*1024) {fail('Message data too large');return;}
             try {
                 var value=JSON.parse(line);
-                if (!value || ['connected','history','error','closed','call','resolved','signaling','mediaSetup','signalResult','attachment','contactSync','typing'].indexOf(value.event)<0) throw Error('invalid response');
+                if (!value || ['connected','history','error','closed','call','resolved','signaling','mediaSetup','signalResult','attachment','contactSync','typing','groupHttp'].indexOf(value.event)<0) throw Error('invalid response');
                 receive(value);
             } catch (_) { fail('Invalid message response');return; }
         }
@@ -37,7 +37,7 @@ module.exports = function (root, demo, receive) {
         if (closed || !child.stdin.writable) {receive({event:'error',message:'Messages disconnected'});return;}
         child.stdin.write(JSON.stringify({command:'send',peer:peer,body:body})+'\n');
     }, createGroup:function(title){if(!closed)child.stdin.write(JSON.stringify({command:"createGroup",title:title})+"\n");}, manageGroup:function(peer,action,value){if(!closed)child.stdin.write(JSON.stringify({command:"manageGroup",peer:peer,action:action,value:value})+"\n");}, conversation:function(peer,action){if(!closed)child.stdin.write(JSON.stringify({command:"conversation",peer:peer,action:action})+"\n");}, typing:function(peer,started){if(!closed)child.stdin.write(JSON.stringify({command:"typing",peer:peer,started:started})+"\n");}, messageAction:function(value){if(!closed)child.stdin.write(JSON.stringify(Object.assign({},value,{command:"messageAction"}))+"\n");}, markRead:function(peer){if(!closed)child.stdin.write(JSON.stringify({command:"markRead",peer:peer})+"\n");}, syncContacts:function(){if(!closed)child.stdin.write('{"command":"syncContacts"}\n');}, sendAttachment:function(peer,type,file,duration){if(!closed&&child.stdin.writable)child.stdin.write(JSON.stringify({command:'sendAttachment',peer:peer,type:type,file:file,duration:duration})+'\n');else{require('./attachments').discard(file);receive({event:'error',message:'Messages disconnected'});}},
-    openAttachment:function(peer,timestamp,index){if(!closed)child.stdin.write(JSON.stringify({command:'openAttachment',peer:peer,timestamp:timestamp,index:index})+'\n');}, mediaSetup:function(){if(!closed)child.stdin.write('{"command":"mediaSetup"}\n');},
+    openAttachment:function(peer,timestamp,index){if(!closed)child.stdin.write(JSON.stringify({command:'openAttachment',peer:peer,timestamp:timestamp,index:index})+'\n');}, mediaSetup:function(peer){if(!closed)child.stdin.write(JSON.stringify({command:'mediaSetup',peer:peer})+'\n');}, groupHttp:function(value){if(!closed)child.stdin.write(JSON.stringify(Object.assign({},value,{command:'groupHttp'}))+'\n');},
     signal:function(value){if(!closed)child.stdin.write(JSON.stringify(Object.assign({},value,{command:'signal'}))+'\n');},
     resolve:function (username) {
         if (!closed && child.stdin.writable) child.stdin.write(JSON.stringify({command:'resolve',username:username})+'\n');

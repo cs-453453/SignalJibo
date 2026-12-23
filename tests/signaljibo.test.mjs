@@ -20,8 +20,8 @@ function setup(media) {
         const operation = {mode, event, cancelled: false}; accountEvents.push(operation);
         return () => {operation.cancelled = true;};
     }, (demo, event) => {
-        const session = {demo, event, messages: [], calls: [], resolutions: [], signals: [], actions:[], typing:[], conversations:[], groups:[], mediaSetups:0, closed: false}; chats.push(session);
-        return {close() {session.closed = true;}, send(peer, body) {session.messages.push({peer, body});}, call(id,peer,action){session.calls.push({id,peer,action});}, resolve(username){session.resolutions.push(username);},messageAction(value){session.actions.push(value);},typing(peer,started){session.typing.push({peer,started});},conversation(peer,action){session.conversations.push({peer,action});},createGroup(title){session.groups.push({title});},manageGroup(peer,action,value){session.groups.push({peer,action,value});},mediaSetup(){session.mediaSetups++;},signal(value){session.signals.push(value);}};
+        const session = {demo, event, messages: [], calls: [], resolutions: [], signals: [], actions:[], typing:[], conversations:[], groups:[], groupHttp:[], mediaSetups:0, closed: false}; chats.push(session);
+        return {close() {session.closed = true;}, send(peer, body) {session.messages.push({peer, body});}, call(id,peer,action){session.calls.push({id,peer,action});}, resolve(username){session.resolutions.push(username);},messageAction(value){session.actions.push(value);},typing(peer,started){session.typing.push({peer,started});},conversation(peer,action){session.conversations.push({peer,action});},createGroup(title){session.groups.push({title});},manageGroup(peer,action,value){session.groups.push({peer,action,value});},mediaSetup(){session.mediaSetups++;},groupHttp(value){session.groupHttp.push(value);},signal(value){session.signals.push(value);}};
     }, undefined, media);
     return {skill: new Skill(), checks, accountEvents, chats};
 }
@@ -359,4 +359,23 @@ test('group creation and member management require explicit touch actions',()=>{
  skill.view.getComponentById('chNewGroup').action.data.callback();for(const key of 'Test')skill.typeKey(key);skill.finishKeyboard();assert.deepEqual(chat.groups[0],{title:'Test'});
  skill.peer='group:test';skill.manageConversation();skill.openGroupMembers();skill.selectGroupMember(1);skill.confirmGroupRemove();assert.equal(chat.groups.length,1);skill.confirmGroupRemove();assert.deepEqual(chat.groups[1],{peer:'group:test',action:'remove',value:'alex'});
  skill.openGroupMembers();skill.toggleGroupInviting();skill.selectGroupMember(0);skill.toggleGroupInviting();assert.equal(chat.groups.length,2);skill.toggleGroupInviting();assert.deepEqual(chat.groups[2],{peer:'group:test',action:'invite',value:'sam'});skill.close();
+});
+
+
+test('group call coordinates media start and authenticated HTTP response routing',()=>{
+ const commands=[];let callback;const media={available:()=>true,start(setup,event){callback=event;return {send:value=>commands.push(value),hangup(){},close(){}};}};
+ const {skill,checks,chats}=setup(media);skill.open();checks[0].done('passed');skill.startChat(false);const chat=chats[0];
+ chat.event({event:'connected',self:'own'});chat.event({event:'history',contacts:{'group:test':'Group'},groups:{'group:test':{members:['own'],admins:['own'],pending:[]}},messages:[]});
+ skill.beginMedia(false,false);chat.event({event:'mediaSetup',device:2,group:{id:'test'}});callback({event:'ready'});assert.deepEqual(commands[0],{command:'groupStart',peer:'group:test',video:false,ring:true});
+ callback({event:'groupHttp',requestId:7,url:'https://sfu.voip.signal.org/' });assert.equal(chat.groupHttp[0].requestId,7);
+ chat.event({event:'groupHttp',command:'groupHttpResponse',requestId:7,status:200,body:'e30='});assert.equal(commands[1].requestId,7);
+ callback({event:'state',state:'connected'});assert.equal(skill.view.getComponentById('videoStatus').text,'Voice call');callback({event:'groupHttp',requestId:8});assert.equal(skill.view.getComponentById('videoStatus').text,'Voice call');skill.close();
+});
+
+
+test('pending group invitations hide messages and require explicit acceptance',()=>{
+ const {skill,checks,chats}=setup();skill.open();checks[0].done('passed');skill.startChat(false);const chat=chats[0];chat.event({event:'connected',self:'own'});
+ chat.event({event:'history',contacts:{'group:test':'Invite'},groups:{'group:test':{members:['alex'],admins:['alex'],pending:['own']}},messages:[]});
+ assert.equal(skill.view.getComponentById('chCompose').display.visible,false);skill.manageConversation();assert.equal(skill.view.getComponentById('conversationPinLabel').text,'Accept invitation');
+ skill.view.getComponentById('conversationArchive').action.data.callback();assert.equal(chat.groups.length,0);skill.view.getComponentById('conversationArchive').action.data.callback();assert.deepEqual(chat.groups[0],{peer:'group:test',action:'decline',value:''});skill.close();
 });

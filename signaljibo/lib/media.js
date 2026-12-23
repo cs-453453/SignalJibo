@@ -64,7 +64,7 @@ function start(root,jibo,setup,receive) {
             if(line.length>1024*1024){fail('Video response too large');return;}
             try{
                 var message=JSON.parse(line);
-                if(['ready','signal','state','frame','error','control'].indexOf(message.event)<0)throw Error('Invalid media event');
+                if(['ready','signal','state','frame','error','control','groupHttp'].indexOf(message.event)<0)throw Error('Invalid media event');
                 if(message.event==='ready'&&setup.video!==false)startCamera();
                 if(message.event==='state'&&message.state==='ended')stopCamera();
                 receive(message);

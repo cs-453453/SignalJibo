@@ -6,10 +6,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ringrtc::{
     common::{CallConfig, CallId, CallMediaType, DataMode, DeviceId},
-    core::{call_manager::CallManager, group_call, signaling},
+    core::{call_manager::{CallManager,CreateGroupCallParams}, group_call, signaling},
     lite::{
         http,
-        sfu::{DemuxId, UserId},
+        sfu::{DemuxId, UserId,GroupMember},
     },
     native::{
         CallState, CallStateHandler, GroupUpdate, GroupUpdateHandler, NativeCallContext,
@@ -38,6 +38,7 @@ enum Control {
         id: CallId,
         state: CallState,
     },
+    Group(GroupUpdate),
     End,
 }
 
@@ -87,20 +88,20 @@ impl SignalingSender for CallCallbacks {
     }
     fn send_call_message(
         &self,
-        _: UserId,
-        _: Vec<u8>,
+        user: UserId,
+        message: Vec<u8>,
         _: group_call::SignalingMessageUrgency,
     ) -> Result<()> {
-        bail!("Group calling is not available")
+        self.control.send(Control::Signal(json!({"event":"signal","kind":"groupOpaque","recipient":STANDARD.encode(user),"opaque":STANDARD.encode(message)}))).map_err(|_|anyhow!("Call controller closed"))
     }
     fn send_call_message_to_group(
         &self,
-        _: group_call::GroupId,
-        _: Vec<u8>,
+        group: group_call::GroupId,
+        message: Vec<u8>,
         _: group_call::SignalingMessageUrgency,
-        _: HashSet<UserId>,
+        recipients: HashSet<UserId>,
     ) -> Result<()> {
-        bail!("Group calling is not available")
+        self.control.send(Control::Signal(json!({"event":"signal","kind":"groupOpaque","group":STANDARD.encode(group),"recipients":recipients.iter().map(|id|STANDARD.encode(id)).collect::<Vec<_>>(),"opaque":STANDARD.encode(message)}))).map_err(|_|anyhow!("Call controller closed"))
     }
     fn send_call_message_to_adhoc_group(
         &self,
@@ -142,12 +143,14 @@ impl CallStateHandler for CallCallbacks {
     }
 }
 impl GroupUpdateHandler for CallCallbacks {
-    fn handle_group_update(&self, _: GroupUpdate) -> Result<()> {
-        Ok(())
+    fn handle_group_update(&self, update: GroupUpdate) -> Result<()> {
+        self.control.send(Control::Group(update)).map_err(|_|anyhow!("Call controller closed"))
     }
 }
 impl http::Delegate for CallCallbacks {
-    fn send_request(&self, _: u32, _: http::Request) {}
+    fn send_request(&self, id: u32, request: http::Request) {
+        let _=self.control.send(Control::Signal(json!({"event":"groupHttp","requestId":id,"url":request.url,"method":format!("{:?}",request.method).to_uppercase(),"headers":request.headers,"body":STANDARD.encode(request.body.unwrap_or_default())})));
+    }
 }
 
 #[derive(Clone)]
@@ -209,6 +212,14 @@ struct Engine {
     video: VideoTrack,
     local_device: DeviceId,
     accept_incoming: Option<CallId>,
+    group: Option<group_call::ClientId>,
+    group_config: Option<Value>,
+    group_joined: bool,
+    group_connected: bool,
+    group_should_ring: bool,
+    factory: PeerConnectionFactory,
+    frames: FrameSink,
+    http: http::DelegatingClient,
 }
 impl Engine {
     fn new(setup: &Value, callbacks: CallCallbacks, frames: FrameSink) -> Result<Self> {
@@ -261,17 +272,17 @@ impl Engine {
             ice,
             audio.clone(),
             video.clone(),
-            Box::new(frames),
+            Box::new(frames.clone()),
         );
         let http = http::DelegatingClient::new(callbacks.clone());
         let platform = NativePlatform::new(
-            factory,
+            factory.clone(),
             Box::new(callbacks.clone()),
             false,
             Box::new(callbacks.clone()),
             Box::new(callbacks),
         );
-        let manager = CallManager::new(platform, http)?;
+        let manager = CallManager::new(platform, http.clone())?;
         Ok(Self {
             manager,
             context,
@@ -279,10 +290,13 @@ impl Engine {
             audio,
             video,
             local_device,
-            accept_incoming: None,
+            accept_incoming: None,group:None,group_config:setup.get("group").cloned(),group_joined:false,group_connected:false,group_should_ring:false,factory,frames,http,
         })
     }
     fn receive(&mut self, value: &Value) -> Result<()> {
+        if value["kind"]=="groupOpaque"{
+            self.manager.received_call_message(bytes(value,"sender")?,device(value,"senderDevice")?,self.local_device,bytes(value,"opaque")?,Duration::from_secs(value["age"].as_u64().unwrap_or(0)));return Ok(());
+        }
         let peer = text(value, "peer")?.to_owned();
         let id = call_id(value)?;
         let sender_device_id = device(value, "senderDevice")?;
@@ -361,8 +375,31 @@ impl Engine {
         }
         Ok(())
     }
+    fn group_members(&self)->Result<Vec<GroupMember>>{
+        let config=self.group_config.as_ref().context("Missing group configuration")?;
+        config["members"].as_array().context("Missing group members")?.iter().map(|member|Ok(GroupMember{user_id:bytes(member,"user")?,member_id:bytes(member,"member")?})).collect()
+    }
+    fn start_group(&mut self,video:bool,ring:bool)->Result<()> {
+        let config=self.group_config.as_ref().context("Missing group configuration")?;
+        self.manager.set_self_uuid(bytes(config,"self")?)?;
+        let id=self.manager.create_group_call_client(CreateGroupCallParams{group_id:bytes(config,"id")?,sfu_url:text(config,"url")?.into(),hkdf_extra_info:Vec::new(),audio_levels_interval:None,dred_duration:0,svc_config:None,peer_connection_factory:Some(self.factory.clone()),outgoing_audio_track:self.audio.clone(),outgoing_video_track:self.video.clone(),incoming_video_sink:Some(Box::new(self.frames.clone()))})?;
+        self.group=Some(id);self.group_should_ring=ring&&self.group_members()?.len()>1;self.manager.set_group_members(id,self.group_members()?);self.manager.set_membership_proof(id,bytes(config,"proof")?);self.manager.set_outgoing_video_muted(id,!video);self.manager.set_outgoing_audio_muted(id,false);self.manager.set_data_mode(id,DataMode::Low);self.manager.connect(id);self.manager.join(id);Ok(())
+    }
+    fn group_update(&mut self,update:GroupUpdate)->Result<()> {
+        match update{
+            GroupUpdate::RequestMembershipProof(id)=>{if let Some(config)=self.group_config.as_ref(){self.manager.set_membership_proof(id,bytes(config,"proof")?);}},
+            GroupUpdate::RequestGroupMembers(id)=>self.manager.set_group_members(id,self.group_members()?),
+            GroupUpdate::JoinStateChanged(id,state)=>{self.group_joined=matches!(state,group_call::JoinState::Joined(_));if self.group_joined&&self.group_should_ring{self.group_should_ring=false;self.manager.group_ring(id,None);}let state=if self.group_joined&&self.group_connected{"connected"}else{"connecting"};output(&json!({"event":"state","state":state}))?;},
+            GroupUpdate::ConnectionStateChanged(_,state)=>{self.group_connected=matches!(state,group_call::ConnectionState::Connected);let state=if self.group_joined&&self.group_connected{"connected"}else{"connecting"};output(&json!({"event":"state","state":state}))?;},
+            GroupUpdate::Ended(_,reason,_)=>output(&json!({"event":"state","state":"ended","reason":format!("{reason:?}")}))?,
+            GroupUpdate::RemoteDeviceStatesChanged(id,devices)=>self.manager.request_video(id,devices.iter().take(4).map(|device|group_call::VideoRequest{demux_id:device.demux_id,width:320,height:240,framerate:Some(10)}).collect(),240),
+            _=>{}
+        }Ok(())
+    }
     fn command(&mut self, value: &Value) -> Result<()> {
         match text(value, "command")? {
+            "groupStart" => self.start_group(value["video"].as_bool().unwrap_or(false),value["ring"].as_bool().unwrap_or(false))?,
+            "groupHttpResponse" => {let id=value["requestId"].as_u64().context("Missing request ID")? as u32;let status=value["status"].as_u64().unwrap_or(602) as u16;self.http.received_response(id,Some(http::Response{status:status.into(),body:bytes(value,"body")?}));},
             "start" => self.manager.create_outgoing_call(
                 text(value, "peer")?.into(),
                 if value["id"].is_string() {
@@ -385,21 +422,17 @@ impl Engine {
                     self.manager.message_send_failure(call_id(value)?);
                 }
             }
-            "hangup" => self.manager.hangup(),
+            "hangup" => {if let Some(id)=self.group.take(){self.manager.leave(id);self.manager.disconnect(id);}else{self.manager.hangup();}},
             "microphone" => {
                 let enabled = value["enabled"].as_bool().context("Missing microphone state")?;
                 self.audio.set_enabled(enabled);
-                self.manager.active_connection()?.update_sender_status(signaling::SenderStatus {
-                    audio_enabled: Some(enabled), ..Default::default()
-                })?;
+                if let Some(id)=self.group{self.manager.set_outgoing_audio_muted(id,!enabled);}else{self.manager.active_connection()?.update_sender_status(signaling::SenderStatus {audio_enabled:Some(enabled),..Default::default()})?;}
                 output(&json!({"event":"control","kind":"microphone","enabled":enabled}))?;
             }
             "camera" => {
                 let enabled = value["enabled"].as_bool().context("Missing camera state")?;
                 self.video.set_enabled(enabled);
-                self.manager.active_connection()?.update_sender_status(signaling::SenderStatus {
-                    video_enabled: Some(enabled), ..Default::default()
-                })?;
+                if let Some(id)=self.group{self.manager.set_outgoing_video_muted(id,!enabled);}else{self.manager.active_connection()?.update_sender_status(signaling::SenderStatus {video_enabled:Some(enabled),..Default::default()})?;}
                 output(&json!({"event":"control","kind":"camera","enabled":enabled}))?;
             }
             "frame" => {
@@ -509,6 +542,7 @@ fn main() -> Result<()> {
                     output(&engine.state(peer, id, state))?;
                 }
             }
+            Ok(Control::Group(update))=>{if let Some(engine)=&mut engine{engine.group_update(update)?;}},
             Ok(Control::End) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -517,7 +551,7 @@ fn main() -> Result<()> {
         }
     }
     if let Some(mut engine) = engine {
-        engine.manager.hangup();
+        if let Some(id)=engine.group.take(){engine.manager.leave(id);engine.manager.disconnect(id);}else{engine.manager.hangup();}
         engine.manager.close()?;
     }
     Ok(())

@@ -96,7 +96,7 @@ pub fn decode_group(key:&[u8],response:&[u8])->Result<GroupInfo,&'static str>{
     Ok(GroupInfo{pending,master_key:STANDARD.encode(key),title,revision:group.version,members,admins,timer,announcements_only:group.announcements_only,terminated:group.terminated})
 }
 
-pub async fn fetch(socket:&ChatConnection,aci:Aci,pni:Pni,key:&[u8])->Result<GroupInfo,&'static str>{
+pub async fn fetch_visible(socket:&ChatConnection,aci:Aci,pni:Pni,key:&[u8])->Result<GroupInfo,&'static str>{
     let raw:[u8;32]=key.try_into().map_err(|_|"Invalid group master key")?;
     let params=GroupSecretParams::derive_from_master_key(GroupMasterKey::new(raw));
     let auth=credential(socket,aci,pni,&params).await?;
@@ -107,7 +107,12 @@ pub async fn fetch(socket:&ChatConnection,aci:Aci,pni:Pni,key:&[u8])->Result<Gro
     let (status,_,body)=crate::attachments::https_request(&url,http::Method::GET,headers,Vec::new(),4*1024*1024,&["storage.signal.org"]).await?;
     if !status.is_success(){return Err("Signal group state request rejected");}
     let info=decode_group(key,&body)?;
-    if info.terminated||!info.members.contains(&aci.service_id_string()){return Err("Account is not a current group member");}
+    if info.terminated||!(info.members.contains(&aci.service_id_string())||info.pending.contains(&aci.service_id_string())){return Err("Account is not a current group member");}
+    Ok(info)
+}
+pub async fn fetch(socket:&ChatConnection,aci:Aci,pni:Pni,key:&[u8])->Result<GroupInfo,&'static str>{
+    let info=fetch_visible(socket,aci,pni,key).await?;
+    if !info.members.contains(&aci.service_id_string()){return Err("Account is not a current group member");}
     Ok(info)
 }
 
@@ -189,6 +194,37 @@ pub async fn update(socket:&ChatConnection,aci:Aci,pni:Pni,key:&[u8],action:&str
     if updated.revision<actions.version{return Err("Group update not yet confirmed");}
     let recipients=old.members.union(&old.pending).chain(updated.members.union(&updated.pending)).cloned().collect();
     Ok((updated,change.encode_to_vec(),recipients))
+}
+
+pub async fn respond_invite(socket:&ChatConnection,aci:Aci,pni:Pni,profile_key:[u8;32],key:&[u8],accept:bool)->Result<(Option<GroupInfo>,Vec<u8>,BTreeSet<String>,u32),&'static str>{
+    let old=fetch_visible(socket,aci,pni,key).await?;let own=aci.service_id_string();
+    if !old.pending.contains(&own)||old.members.contains(&own){return Err("Group invitation is unavailable");}
+    let params=GroupSecretParams::derive_from_master_key(GroupMasterKey::new(key.try_into().map_err(|_|"Invalid group key")?));
+    use proto::group_change::actions::*;
+    let version=old.revision.checked_add(1).ok_or("Group revision exhausted")?;
+    let mut actions=proto::group_change::Actions{version,..Default::default()};
+    if accept{actions.promote_members_pending_profile_key.push(PromoteMemberPendingProfileKeyAction{presentation:own_presentation(socket,aci,profile_key,params).await?,..Default::default()});}
+    else{actions.delete_members_pending_profile_key.push(DeleteMemberPendingProfileKeyAction{deleted_user_id:zkgroup::serialize(&params.encrypt_service_id(aci.into()))});}
+    let response=group_request(socket,aci,pni,&params,http::Method::PATCH,actions.encode_to_vec()).await?;
+    let change=proto::GroupChangeResponse::decode(response.as_slice()).map_err(|_|"Invalid group invitation response")?.group_change.ok_or("Missing group change")?;
+    server_params()?.verify_signature(&change.actions,change.server_signature.as_slice().try_into().map_err(|_|"Invalid group change signature")?).map_err(|_|"Group change signature invalid")?;
+    let updated=if accept{Some(fetch(socket,aci,pni,key).await?)}else{None};
+    let recipients=old.members.union(&old.pending).cloned().collect();
+    Ok((updated,change.encode_to_vec(),recipients,version))
+}
+
+pub async fn call_setup(socket:&ChatConnection,aci:Aci,pni:Pni,key:&[u8])->Result<Value,&'static str>{
+    let info=fetch(socket,aci,pni,key).await?;
+    let params=GroupSecretParams::derive_from_master_key(GroupMasterKey::new(key.try_into().map_err(|_|"Invalid group key")?));
+    let mut headers=http::HeaderMap::new();
+    headers.insert(http::header::AUTHORIZATION,credential(socket,aci,pni,&params).await?.parse().map_err(|_|"Invalid group auth")?);
+    let url=url::Url::parse("https://storage.signal.org/v2/groups/token").unwrap();
+    let (status,_,body)=crate::attachments::https_request(&url,http::Method::GET,headers,Vec::new(),65536,&["storage.signal.org"]).await?;
+    if !status.is_success(){return Err("Signal rejected group call membership proof");}
+    let proof=proto::ExternalGroupCredential::decode(body.as_slice()).map_err(|_|"Invalid group call proof")?.token;
+    if proof.is_empty(){return Err("Missing group call proof");}
+    let members:Vec<_>=info.members.iter().filter_map(|id|Aci::parse_from_service_id_string(id)).map(|id|serde_json::json!({"user":STANDARD.encode(id.service_id_binary()),"member":STANDARD.encode(zkgroup::serialize(&params.encrypt_service_id(id.into())))})).collect();
+    Ok(serde_json::json!({"id":STANDARD.encode(params.get_group_identifier()),"proof":STANDARD.encode(proof.as_bytes()),"members":members,"self":STANDARD.encode(aci.service_id_binary()),"url":"https://sfu.voip.signal.org/"}))
 }
 
 #[cfg(test)]

@@ -68,7 +68,7 @@ module.exports={
         var peers=self.peers(), start=self.contactPage*4;
         var blocked=self.blocked&&self.blocked.indexOf(self.peer)>=0;
         var isGroup=!!self.peer&&self.peer.indexOf("group:")===0;
-        var canCall=!self.demo&&self.mediaAvailable&&!!self.peer&&self.peer!==self.ownPeer&&!blocked&&!isGroup;
+        var canCall=!self.demo&&self.mediaAvailable&&!!self.peer&&self.peer!==self.ownPeer&&!blocked&&(!isGroup||!!(self.groups[self.peer]&&self.groups[self.peer].members.indexOf(self.ownPeer)>=0));
         ['chVoiceCall','chVoiceCallLabel','chVideoCall','chVideoCallLabel'].forEach(function(id){self.show(id,canCall);});
         self.show('chBackground',self.demo&&self.canTestBackground);self.show('chBackgroundLabel',self.demo&&self.canTestBackground);
         self.show('chTestCall',self.demo);self.show('chTestCallLabel',self.demo);
@@ -82,15 +82,15 @@ module.exports={
         set('chPage',self.demo?' ':peers.length?String(start+1)+'–'+Math.min(start+4,peers.length)+' of '+peers.length:(self.searchQuery?'No matches':self.archiveMode?'No archived chats':'No conversations'));
         set('chPeer',self.peer?name(self.peer,self)+(self.demo?'':' ›'):'Choose a conversation');
         var visible=items(self),total=messages(self).length;
-        var canCompose=!!self.peer&&!blocked;
+        var canCompose=!!self.peer&&!blocked&&(!isGroup||!!(self.groups[self.peer]&&self.groups[self.peer].members.indexOf(self.ownPeer)>=0));
         var canvas=bubbles.draw(self,visible,canCompose);
         var earlier=self.messagePage*5+5<total,later=self.messagePage>0;
         self.show('chHistoryOlder',earlier);self.show('chHistoryOlderLabel',earlier);self.show('chHistoryNewer',later);self.show('chHistoryNewerLabel',later);
-        self.show('chPhoto',!self.demo&&!!self.peer&&!blocked&&!isGroup);self.show('chPhotoLabel',!self.demo&&!!self.peer&&!blocked&&!isGroup);
-        self.show('chClip',!self.demo&&!!self.peer&&self.canRecordVideo&&!blocked&&!isGroup);self.show('chClipLabel',!self.demo&&!!self.peer&&self.canRecordVideo&&!blocked&&!isGroup);
-        self.show('chVoiceNote',!self.demo&&!!self.peer&&self.canRecordVoice&&!blocked&&!isGroup);self.show('chVoiceNoteLabel',!self.demo&&!!self.peer&&self.canRecordVoice&&!blocked&&!isGroup);
+        self.show('chPhoto',!self.demo&&!!self.peer&&!blocked&&(!isGroup||!!(self.groups[self.peer]&&self.groups[self.peer].members.indexOf(self.ownPeer)>=0)));self.show('chPhotoLabel',!self.demo&&!!self.peer&&!blocked&&(!isGroup||!!(self.groups[self.peer]&&self.groups[self.peer].members.indexOf(self.ownPeer)>=0)));
+        self.show('chClip',!self.demo&&!!self.peer&&self.canRecordVideo&&!blocked&&(!isGroup||!!(self.groups[self.peer]&&self.groups[self.peer].members.indexOf(self.ownPeer)>=0)));self.show('chClipLabel',!self.demo&&!!self.peer&&self.canRecordVideo&&!blocked&&(!isGroup||!!(self.groups[self.peer]&&self.groups[self.peer].members.indexOf(self.ownPeer)>=0)));
+        self.show('chVoiceNote',!self.demo&&!!self.peer&&self.canRecordVoice&&!blocked&&(!isGroup||!!(self.groups[self.peer]&&self.groups[self.peer].members.indexOf(self.ownPeer)>=0)));self.show('chVoiceNoteLabel',!self.demo&&!!self.peer&&self.canRecordVoice&&!blocked&&(!isGroup||!!(self.groups[self.peer]&&self.groups[self.peer].members.indexOf(self.ownPeer)>=0)));
         for(i=0;i<5;i++){var item=visible[i],hasMedia=!!(item&&item.attachments&&item.attachments.length);self.show('chItem'+i,!!item);self.show('chLine'+i,!canvas);set('chLine'+i,item?cut((item.outgoing?'You: ':'Them: ')+item.body+(hasMedia?' · Tap to open':'')+((item.status==='unknown'||item.status==='sending')?' (unconfirmed)':item.status==='delivered'?' ✓':item.status==='read'||item.status==='viewed'?' ✓✓':''),49):' ');}
-        set('chDraft',blocked?'Contact blocked on Signal':self.peer?(self.typingPeers&&self.typingPeers[self.peer]>Date.now()?'Typing…':visible.length?'':'Start a conversation'):'Choose a conversation');
-        self.show('chCompose',!!self.peer&&!blocked);self.show('chComposeLabel',!!self.peer&&!blocked);
+        set('chDraft',isGroup&&!canCompose?'Group invitation · tap group name':blocked?'Contact blocked on Signal':self.peer?(self.typingPeers&&self.typingPeers[self.peer]>Date.now()?'Typing…':visible.length?'':'Start a conversation'):'Choose a conversation');
+        self.show('chCompose',canCompose);self.show('chComposeLabel',canCompose);
     }
 };

@@ -170,7 +170,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                         player.render(this);
                     }
                 }else if(isCall){
-                    this.view.getComponentById('callTitle').text = this.demo ? 'Test incoming call' : (this.incoming.video?'Incoming video call':'Incoming audio call');
+                    this.view.getComponentById('callTitle').text = this.demo ? 'Test incoming call' : (this.incoming.group?'Incoming group call':this.incoming.video?'Incoming video call':'Incoming audio call');
                     this.view.getComponentById('callPeer').text = this.demo ? 'Test contact' : String(this.contacts[this.incoming.peer]||this.incoming.peer).slice(0,36);
                     this.view.getComponentById('callHint').text = this.demo ? 'Synthetic call • tap to respond' : this.mediaAvailable ? 'Tap a button to respond' : 'Video engine is still in development';
                     self.show('callAccept',this.demo||(this.mediaAvailable&&this.pendingSignals.length>0));self.show('callAcceptText',this.demo||(this.mediaAvailable&&this.pendingSignals.length>0));
@@ -336,6 +336,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                     else if(message.kind==='offer')self.pendingSignals=[message];
                     else if(self.pendingSignals.length&&self.pendingSignals[0].id===message.id&&self.pendingSignals[0].peer===message.peer&&self.pendingSignals.length<128)self.pendingSignals.push(message);
                 }else if(message.event==='mediaSetup'&&self.mediaPending){self.launchMedia(message);}
+                else if(message.event==='groupHttp'&&self.mediaSession){self.mediaSession.send(message);self.lastGroupHttpStatus=message.status;self.lastGroupHttpDiagnostic=message.diagnostic||'';if(message.status>=400&&message.status!==404&&!self.mediaConnected){self.mediaStatus='Call service status '+message.status;}}
                 else if(message.event==='signalResult'&&self.mediaSession){self.mediaSession.send(message);}
                 else if(message.event==='call') {
                     if(message.state==='ringing'){self.stopTyping();if(self.state==='attachment')self.cancelAttachment();self.ring(message);}
@@ -514,7 +515,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
         }
         ring(message){
             if(!message.id||!message.peer||message.expires<=Date.now())return;
-            this.clearIncoming();this.incoming=message;this.state='ringing';this.ringTone.start();
+            this.clearIncoming();this.incoming=message;if(message.group&&message.signal)this.pendingSignals=[message.signal];this.state='ringing';this.ringTone.start();
             var self=this;
             this.callTimer=setTimeout(function(){
                 self.clearIncoming();if(self.state==='ringing'){self.state='chat';self.chatNotice='Missed call';self.render();}
@@ -537,23 +538,26 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             this.mediaVideo=video!==false;this.mediaConnected=false;this.micEnabled=true;this.cameraEnabled=this.mediaVideo;
             this.mediaPending={incoming:incoming,peer:this.peer,video:this.mediaVideo};
             this.clearIncoming();this.mediaReady=false;this.mediaStatus='Connecting…';this.state='video';
-            this.chatSession.mediaSetup();this.render();
+            this.chatSession.mediaSetup(this.peer);this.render();
         }
         launchMedia(setup){
             var self=this,pending=this.mediaPending;
             if(!pending)return;
+            if(setup.group){this.mediaStatus='Joining group…';this.lastGroupHttpStatus=null;this.lastGroupHttpDiagnostic='';}
             try{
                 this.mediaSession=media.start(Object.assign({},setup,{video:pending.video}),function(event){
-                    if(event.event==='signal'){if(self.chatSession)self.chatSession.signal(event);return;}
+                    if(event.event==='groupHttp'){if(self.chatSession&&self.chatSession.groupHttp)self.chatSession.groupHttp(event);if(!self.mediaConnected){self.mediaStatus='Contacting call server…';self.render();}return;}
+                    if(event.event==='signal'){if(self.chatSession)self.chatSession.signal(event.kind==='groupOpaque'?Object.assign({},event,{peer:pending.peer}):event);return;}
                     if(self.state!=='video')return;
                     if(event.event==='ready'){
                         self.mediaReady=true;
                         if(pending.incoming){
                             self.pendingSignals.forEach(function(signal){self.mediaSession.send(signal);});
                             self.pendingSignals=[];
-                        }else self.mediaSession.send({command:'start',peer:pending.peer,video:pending.video});
+                        }
+                        if(setup.group)self.mediaSession.send({command:'groupStart',peer:pending.peer,video:pending.video,ring:!pending.incoming});else if(!pending.incoming)self.mediaSession.send({command:'start',peer:pending.peer,video:pending.video});
                     }else if(event.event==='state'){
-                        if(event.state==='ended'){var reason=event.reason;self.endMedia(reason==='ConnectionFailure'?'Could not connect the call':reason==='Timeout'?'Call timed out':reason==='SignalingFailure'?'Call signaling failed':reason==='InternalFailure'?'Call media failed':'Call ended');return;}
+                        if(event.state==='ended'){var reason=event.reason;if(setup.group&&reason!=='DeviceExplicitlyDisconnected'){self.endMedia('Group call: '+(self.lastGroupHttpStatus?'HTTP '+self.lastGroupHttpStatus+' ': '')+(self.lastGroupHttpDiagnostic||reason||'ended'));return;}self.endMedia(reason==='ConnectionFailure'?'Could not connect the call':reason==='Timeout'?'Call timed out':reason==='SignalingFailure'?'Call signaling failed':reason==='InternalFailure'?'Call media failed':'Call ended');return;}
                         self.mediaConnected=event.state==='connected';
                         self.mediaStatus=event.state==='connected'?(pending.video?'Video call':'Voice call'):event.state==='ringing'?'Ringing…':'Connecting…';
                     }else if(event.event==='frame'&&pending.video){self.drawVideo(event);}
@@ -619,7 +623,9 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             return peers.filter(function(peer){return self.pinned.indexOf(peer)>=0;}).concat(peers.filter(function(peer){return self.pinned.indexOf(peer)<0;}));
         }
         toggleArchive(){this.archiveMode=!this.archiveMode;this.searchQuery='';this.contactPage=0;this.messagePage=0;this.peer=this.peers()[0]||null;this.render();}
-        manageConversation(){if(this.peer&&!this.demo&&this.chatSession&&this.chatSession.conversation){this.state='conversation';this.render();}}
+        manageConversation(){if(this.peer&&!this.demo&&this.chatSession&&this.chatSession.conversation){this.groupConfirm=null;this.state='conversation';this.render();}}
+        isGroupInvited(){var group=this.groups[this.peer];return !!(group&&group.pending.indexOf(this.ownPeer)>=0&&group.members.indexOf(this.ownPeer)<0);}
+        respondGroupInvite(accept){if(!this.isGroupInvited()||!this.chatSession||!this.chatSession.manageGroup)return;if(!accept&&this.groupConfirm!=='decline'){this.groupConfirm='decline';this.render();return;}this.chatSession.manageGroup(this.peer,accept?'accept':'decline','');if(!accept)this.peer=null;this.groupConfirm=null;this.state='chat';this.render();}
         openGroupMembers(){this.groupPage=0;this.groupSelected=null;this.groupConfirm=null;this.groupInviting=false;this.state='group';this.render();}
         selectGroupMember(i){this.groupSelected=groupView.rows(this)[this.groupPage*4+i]||null;this.groupConfirm=null;this.render();}
         pageGroup(direction){this.groupPage=Math.max(0,Math.min(Math.ceil(groupView.rows(this).length/4)-1,this.groupPage+direction));this.groupSelected=null;this.groupConfirm=null;this.render();}

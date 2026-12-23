@@ -736,6 +736,7 @@ async fn receive(
         if let Some(remote) = remote {
             signal["remoteIdentity"] = json!(STANDARD.encode(remote.serialize()));
             signal["localIdentity"] = json!(STANDARD.encode(local.identity_key().serialize()));
+            if let Some(notice)=group_ring_notice(state,account,&signal,now()?){state.call_notice=Some(notice);}
             state.call_signal = Some(signal);
         }
     }
@@ -935,11 +936,13 @@ fn queue_group(state:&mut ChatState,sender:&str,outgoing:bool,mut data:proto::Da
     if state.pending_groups.len()>=100{state.pending_groups.remove(0);}
     state.pending_groups.push(PendingGroup{id,key,sender:sender.into(),outgoing,revision,payload});
 }
-fn apply_group_messages(state:&mut ChatState,id:&str,info:crate::groups::GroupInfo){
+fn apply_group_messages(state:&mut ChatState,id:&str,info:crate::groups::GroupInfo,own:&str){
     let pending=std::mem::take(&mut state.pending_groups);
     for item in pending{
-        if item.id!=id||item.revision>info.revision{state.pending_groups.push(item);continue;}
-        if info.terminated||!info.members.contains(&item.sender)||info.timer>0||state.blocked_peers.contains(&item.sender){continue;}
+        if item.id!=id{state.pending_groups.push(item);continue;}
+        if info.terminated||!info.members.contains(own){continue;}
+        if item.revision>info.revision{state.pending_groups.push(item);continue;}
+        if !info.members.contains(&item.sender)||info.timer>0||state.blocked_peers.contains(&item.sender){continue;}
         let Ok(raw)=STANDARD.decode(&item.payload)else{continue;};
         let Ok(mut data)=proto::DataMessage::decode(raw.as_slice())else{continue;};
         data.group_v2=None;
@@ -960,7 +963,7 @@ fn launch_group_fetch(state:&ChatState,active:&mut bool,socket:&Arc<ChatConnecti
     let id=pending.id.clone();let aci=account.aci;let socket=Arc::clone(socket);let tx=tx.clone();
     *active=true;
     tokio::spawn(async move{
-        let result=crate::groups::fetch(&socket,aci,pni,&key).await;
+        let result=crate::groups::fetch_visible(&socket,aci,pni,&key).await;
         let _=tx.send((id,result)).await;
     });
 }
@@ -1203,6 +1206,39 @@ fn encode_sent_sync(sent:proto::sync_message::Sent)->Vec<u8>{
     crate::messages::pad(&content.encode_to_vec())
 }
 
+// RingRTC signaling.proto CallMessage ring fields. Decode only the ring metadata;
+// device-to-device media signaling remains opaque to the chat process.
+#[derive(Clone,prost::Message)]
+struct GroupRingMessage {
+    #[prost(message,optional,tag="2")]
+    intention:Option<GroupRingFields>,
+    #[prost(message,optional,tag="3")]
+    response:Option<GroupRingFields>,
+}
+#[derive(Clone,prost::Message)]
+struct GroupRingFields {
+    #[prost(bytes="vec",optional,tag="1")]
+    group_id:Option<Vec<u8>>,
+    #[prost(int32,optional,tag="2")]
+    kind:Option<i32>,
+    #[prost(sfixed64,optional,tag="3")]
+    ring_id:Option<i64>,
+}
+fn group_ring_notice(state:&ChatState,account:&Account,signal:&Value,time:u64)->Option<Value>{
+    if signal["kind"]!="groupOpaque"||signal["age"].as_u64()? >=60{return None;}
+    let source=signal["peer"].as_str()?;
+    let ring=GroupRingMessage::decode(STANDARD.decode(signal["opaque"].as_str()?).ok()?.as_slice()).ok()?;
+    let (fields,response)=match (ring.intention,ring.response){(Some(fields),None)=>(fields,false),(None,Some(fields))=>(fields,true),_=>return None};
+    let id=format!("group:{}",STANDARD.encode(fields.group_id?));
+    let group=state.groups.get(&id)?;
+    if group.terminated||!group.members.contains(source){return None;}
+    let ring_id=fields.ring_id?;let kind=fields.kind?;
+    if response&&source!=account.aci.service_id_string(){return None;}
+    let ringing=!response&&kind==0&&source!=account.aci.service_id_string();
+    if !ringing&&!(response&&matches!(kind,1|2|3)||!response&&kind==1){return None;}
+    let expires=time.saturating_add((60-signal["age"].as_u64()?)*1000);
+    Some(json!({"event":"call","id":ring_id.to_string(),"peer":id,"group":true,"sender":source,"state":if ringing{"ringing"}else{"ended"},"video":false,"expires":expires,"signal":signal}))
+}
 fn call_notice(
     plaintext: &[u8],
     peer: &str,
@@ -1261,6 +1297,10 @@ fn media_signal(
         return None;
     }
     let mut event = json!({"event":"signaling","command":"receive","peer":peer,"senderDevice":u32::from(remote),"age":now.saturating_sub(timestamp.unwrap_or(now))/1000});
+    if let Some(opaque)=message.opaque.as_ref(){
+        let aci=Aci::parse_from_service_id_string(peer)?;
+        event["kind"]=json!("groupOpaque");event["opaque"]=json!(STANDARD.encode(opaque.data.as_ref()?));event["sender"]=json!(STANDARD.encode(aci.service_id_binary()));return Some(event);
+    }
     let id = if let Some(offer) = message.offer {
         if event["age"].as_u64().unwrap_or_default() > 60 {
             return None;
@@ -1304,6 +1344,11 @@ fn media_signal(
 }
 
 fn media_message(value: &Value) -> Result<proto::CallMessage, &'static str> {
+    if value["kind"]=="groupOpaque"{
+        let data=STANDARD.decode(value["opaque"].as_str().ok_or("Missing group call message")?).map_err(|_|"Invalid group call message")?;
+        if data.is_empty()||data.len()>65536{return Err("Invalid group call message");}
+        return Ok(proto::CallMessage{opaque:Some(proto::call_message::Opaque{data:Some(data),urgency:Some(1)}),..Default::default()});
+    }
     let id = value["id"]
         .as_str()
         .and_then(|id| id.parse::<u64>().ok())
@@ -1463,8 +1508,7 @@ async fn send(
     .await
 }
 
-async fn send_group(socket:&ChatConnection,api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,id:&str,body:&str)->Result<(),&'static str>{
-    if body.trim().is_empty()||body.len()>2048{return Err("Invalid group text");}
+async fn group_for_send(socket:&ChatConnection,state:&ChatState,account:&Account,id:&str)->Result<(Vec<u8>,crate::groups::GroupInfo),&'static str>{
     let old=state.groups.get(id).ok_or("Group membership is unavailable")?;
     let key=STANDARD.decode(&old.master_key).map_err(|_|"Invalid group key")?;
     let pni=account.pni.ok_or("Group credentials are unavailable")?;
@@ -1472,13 +1516,21 @@ async fn send_group(socket:&ChatConnection,api:&Api,store:&AccountState,state:&m
     if crate::groups::identifier(&key)?!=id{return Err("Group identifier mismatch");}
     let own=account.aci.service_id_string();
     if info.terminated||!info.members.contains(&own)||info.timer>0||info.announcements_only&&!info.admins.contains(&own){return Err("This group does not allow sending this message on Jibo");}
-    let timestamp=now()?;
-    let data=proto::DataMessage{body:Some(body.into()),timestamp:Some(timestamp),profile_key:Some(account.profile_key.to_vec()),
-        group_v2:Some(proto::GroupContextV2{master_key:Some(key),revision:Some(info.revision),group_change:None}),..Default::default()};
+    Ok((key,info))
+}
+async fn send_group(socket:&ChatConnection,api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,id:&str,body:&str)->Result<(),&'static str>{
+    if body.trim().is_empty()||body.len()>2048{return Err("Invalid group text");}
+    let data=proto::DataMessage{body:Some(body.into()),timestamp:Some(now()?),profile_key:Some(account.profile_key.to_vec()),..Default::default()};
+    send_group_data(socket,api,store,state,account,id,body,data).await
+}
+async fn send_group_data(socket:&ChatConnection,api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,id:&str,body:&str,mut data:proto::DataMessage)->Result<(),&'static str>{
+    let (key,info)=group_for_send(socket,state,account,id).await?;
+    let own=account.aci.service_id_string();let timestamp=data.timestamp.ok_or("Missing group message timestamp")?;
+    data.group_v2=Some(proto::GroupContextV2{master_key:Some(key),revision:Some(info.revision),group_change:None});
     let recipients:Vec<_>=info.members.iter().filter(|peer|*peer!=&own&&!state.blocked_peers.contains(*peer)).cloned().collect();
     let mut failed=recipients.len()+1!=info.members.len();
     state.groups.insert(id.into(),info);
-    save_message(state,History{peer:id.into(),body:body.into(),timestamp,outgoing:true,status:"sending".into(),attachments:Vec::new(),details:MessageDetails{sender:Some(own.clone()),..Default::default()}});
+    save_message(state,History{peer:id.into(),body:body.into(),timestamp,outgoing:true,status:"sending".into(),attachments:data.attachments.iter().map(|pointer|STANDARD.encode(pointer.encode_to_vec())).collect(),details:MessageDetails{sender:Some(own.clone()),..Default::default()}});
     store.save_chat(state)?;
     let payload=crate::messages::pad(&proto::Content{content:Some(proto::content::Content::DataMessage(data.clone())),..Default::default()}.encode_to_vec());
     // Signal's normal pairwise encryption is also used for group messages
@@ -1554,10 +1606,10 @@ async fn send_message_action(api:&Api,store:&AccountState,state:&mut ChatState,a
     store.save_chat(state)
 }
 
-async fn send_attachment(api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,peer:&str,content_type:&str,name:&str,duration:Option<f64>)->Result<(),&'static str>{
+async fn send_attachment(socket:&ChatConnection,api:&Api,store:&AccountState,state:&mut ChatState,account:&Account,peer:&str,content_type:&str,name:&str,duration:Option<f64>)->Result<(),&'static str>{
     check_contact_timer(state,peer)?;
     let label=crate::attachments::kind(content_type).ok_or("Unsupported attachment type")?;
-    if ServiceId::parse_from_service_id_string(peer).is_none(){return Err("Invalid attachment recipient");}
+    if peer.starts_with("group:"){group_for_send(socket,state,account,peer).await?;}else if ServiceId::parse_from_service_id_string(peer).is_none(){return Err("Invalid attachment recipient");}
     let plaintext=store.take_attachment(name,crate::attachments::MAX_MEDIA)?;
     let size=plaintext.len() as u32;
     let (ciphertext,key,digest)=crate::attachments::encrypt(&plaintext)?;
@@ -1575,6 +1627,7 @@ async fn send_attachment(api:&Api,store:&AccountState,state:&mut ChatState,accou
     };
     let own=account.aci.service_id_string();
     let message=proto::DataMessage{timestamp:Some(timestamp),attachments:vec![pointer],profile_key:Some(account.profile_key.to_vec()),..Default::default()};
+    if peer.starts_with("group:"){return send_group_data(socket,api,store,state,account,peer,label,message).await;}
     let sync=sent_sync_data(peer,message.clone(),timestamp)?;
     if peer==own {
         return send_payload(api,store,state,account,peer,Some(label),sync,timestamp,true).await;
@@ -1879,7 +1932,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                 match result{
                     Ok(info)=>{
                         let before=state.pending_groups.len();
-                        apply_group_messages(&mut state,&id,info);store.save_chat(&state)?;history(&state);
+                        apply_group_messages(&mut state,&id,info,&account.aci.service_id_string());store.save_chat(&state)?;history(&state);
                         if state.pending_groups.len()<before{launch_group_fetch(&state,&mut group_active,&socket,&account,&group_tx);}
                     }
                     Err("Account is not a current group member")=>{state.pending_groups.retain(|item|item.id!=id);state.groups.remove(&id);store.save_chat(&state)?;history(&state);}
@@ -1906,7 +1959,12 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                 Some(ServerEvent::IncomingMessage{envelope,server_delivery_timestamp,send_ack,..}) => {
                     let mut candidate=state.clone();
                     match receive(&mut candidate,&account,&envelope,server_delivery_timestamp).await.and_then(|_|store.save_chat(&candidate)) {
-                        Ok(()) => { state=candidate; let _=send_ack(http::StatusCode::OK); if let Some(signal)=state.call_signal.take(){emit(signal);} if let Some(notice)=state.call_notice.take(){emit(notice);} if let Some(typing)=state.typing_notice.take(){emit(typing);} retry_sender_envelopes(&mut state,&account,store).await?; history(&state); launch_contact_download(&state,&mut contact_active,&contact_tx); launch_group_fetch(&state,&mut group_active,&socket,&account,&group_tx); }
+                        Ok(()) => { state=candidate; let _=send_ack(http::StatusCode::OK); if let Some(signal)=state.call_signal.take(){emit(signal);} if let Some(notice)=state.call_notice.take(){
+                            if notice["group"]==true&&notice["state"]=="ringing"{
+                                let verified=async{let id=notice["peer"].as_str()?;let group=state.groups.get(id)?;let key=STANDARD.decode(&group.master_key).ok()?;let info=crate::groups::fetch(&socket,account.aci,account.pni?,&key).await.ok()?;Some(info.members.contains(notice["sender"].as_str()?))}.await.unwrap_or(false);
+                                if verified&&notice["expires"].as_u64().unwrap_or_default()>now()?{emit(notice);}
+                            }else{emit(notice);}
+                        } if let Some(typing)=state.typing_notice.take(){emit(typing);} retry_sender_envelopes(&mut state,&account,store).await?; history(&state); launch_contact_download(&state,&mut contact_active,&contact_tx); launch_group_fetch(&state,&mut group_active,&socket,&account,&group_tx); }
                         Err(message) => { let _=send_ack(http::StatusCode::SERVICE_UNAVAILABLE); emit(json!({"event":"error","message":message})); break; }
                     }
                 },
@@ -1936,7 +1994,7 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                 },
                 Some(request) if request["command"]=="sendAttachment" => {
                     let result=match (request["peer"].as_str(),request["type"].as_str(),request["file"].as_str()){
-                        (Some(peer),Some(kind),Some(file))=>send_attachment(&api,store,&mut state,&account,peer,kind,file,request["duration"].as_f64()).await,
+                        (Some(peer),Some(kind),Some(file))=>send_attachment(&socket,&api,store,&mut state,&account,peer,kind,file,request["duration"].as_f64()).await,
                         _=>Err("Invalid attachment request"),
                     };
                     if let Err(message)=result{emit(json!({"event":"error","message":message}));}
@@ -1984,6 +2042,19 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                         if send_payload(&api,store,&mut state,&account,&own,None,sync,timestamp,true).await.is_err(){emit(json!({"event":"error","message":"Group created; linked-device sync unavailable"}));}
                         emit(json!({"event":"resolved","peer":id,"username":title}));
                         Ok::<(),&'static str>(())
+                    }.await;
+                    if let Err(message)=result{emit(json!({"event":"error","message":message}));}history(&state);
+                },
+                Some(request) if request["command"]=="manageGroup"&&matches!(request["action"].as_str(),Some("accept"|"decline")) => {
+                    let result=async{let id=request["peer"].as_str().ok_or("Missing group")?;let old=state.groups.get(id).ok_or("Group unavailable")?;let key=STANDARD.decode(&old.master_key).map_err(|_|"Invalid group key")?;
+                        let (updated,change,recipients,revision)=crate::groups::respond_invite(&socket,account.aci,account.pni.ok_or("Group credentials unavailable")?,account.profile_key,&key,request["action"]=="accept").await?;
+                        if let Some(info)=updated{state.groups.insert(id.into(),info);}else{state.groups.remove(id);state.pending_groups.retain(|item|item.id!=id);}
+                        store.save_chat(&state)?;let timestamp=now()?;let own=account.aci.service_id_string();
+                        let data=proto::DataMessage{timestamp:Some(timestamp),group_v2:Some(proto::GroupContextV2{master_key:Some(key),revision:Some(revision),group_change:Some(change)}),..Default::default()};
+                        let payload=crate::messages::pad(&proto::Content{content:Some(proto::content::Content::DataMessage(data.clone())),..Default::default()}.encode_to_vec());let mut failed=false;
+                        for peer in recipients{if peer!=own&&!state.blocked_peers.contains(&peer)&&send_payload(&api,store,&mut state,&account,&peer,None,payload.clone(),timestamp,false).await.is_err(){failed=true;}}
+                        let sync=encode_sent_sync(proto::sync_message::Sent{timestamp:Some(timestamp),message:Some(data),..Default::default()});if send_payload(&api,store,&mut state,&account,&own,None,sync,timestamp,true).await.is_err(){failed=true;}
+                        if failed{Err("Invitation updated; some notifications could not be delivered")}else{Ok(())}
                     }.await;
                     if let Err(message)=result{emit(json!({"event":"error","message":message}));}history(&state);
                 },
@@ -2043,16 +2114,64 @@ pub async fn run(store: &AccountState) -> Result<(), &'static str> {
                     }
                 },
                 Some(request) if request["command"]=="mediaSetup" => {
-                    match media_setup(&socket,account.device).await{
+                    let result=async{let mut setup=media_setup(&socket,account.device).await?;
+                        if let Some(peer)=request["peer"].as_str().filter(|p|p.starts_with("group:")){
+                            let group=state.groups.get(peer).ok_or("Group unavailable")?;
+                            let key=STANDARD.decode(&group.master_key).map_err(|_|"Invalid group key")?;
+                            setup["group"]=crate::groups::call_setup(&socket,account.aci,account.pni.ok_or("Group credentials unavailable")?,&key).await?;
+                        }Ok::<_,&'static str>(setup)}.await;
+                    match result{
                         Ok(value)=>emit(value),
                         Err(message)=>emit(json!({"event":"error","message":message})),
                     }
+                },
+                Some(request) if request["command"]=="groupHttp" => {
+                    let response=async{
+                        let url=url::Url::parse(request["url"].as_str().ok_or("Missing SFU URL")?).map_err(|_|"Invalid SFU URL")?;
+                        let method=http::Method::from_bytes(request["method"].as_str().ok_or("Missing SFU method")?.as_bytes()).map_err(|_|"Invalid SFU method")?;
+                        if !matches!(method,http::Method::GET|http::Method::PUT|http::Method::POST|http::Method::DELETE){return Err("Unsupported SFU method");}
+                        let mut headers=http::HeaderMap::new();if let Some(values)=request["headers"].as_object(){for (name,value) in values{if name.eq_ignore_ascii_case("authorization")||name.eq_ignore_ascii_case("content-type")||name.eq_ignore_ascii_case("x-room-id"){headers.insert(http::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_|"Invalid SFU header")?,value.as_str().ok_or("Invalid SFU header")?.parse().map_err(|_|"Invalid SFU header")?);}}}
+                        headers.insert(http::header::USER_AGENT,format!("Signal-Desktop/{} Linux (SignalJibo)",include_str!("../desktop-version.txt").trim()).parse().map_err(|_|"Invalid SFU user agent")?);
+                        headers.insert("x-signal-agent","OWD".parse().unwrap());
+                        let body=STANDARD.decode(request["body"].as_str().unwrap_or("")).map_err(|_|"Invalid SFU body")?;if body.len()>65536{return Err("SFU request too large");}
+                        let (status,_,body)=crate::attachments::https_request(&url,method,headers,body,1024*1024,&["sfu.voip.signal.org"]).await?;
+                        let diagnostic=if !status.is_success(){let lower=String::from_utf8_lossy(&body).to_lowercase();["user-agent","user agent","header","ice","dhe","room","auth","json","version","request","missing","invalid"].iter().filter(|word|lower.contains(**word)).copied().collect::<Vec<_>>().join(" ")}else{String::new()};
+                        Ok::<_,&'static str>(json!({"event":"groupHttp","command":"groupHttpResponse","requestId":request["requestId"],"status":status.as_u16(),"body":STANDARD.encode(body),"diagnostic":diagnostic}))
+                    }.await;
+                    emit(response.unwrap_or_else(|error|json!({"event":"groupHttp","command":"groupHttpResponse","requestId":request["requestId"],"status":602,"body":"","diagnostic":error})));
+                },
+                Some(request) if request["command"]=="signal" && request["kind"]=="groupOpaque" => {
+                    let result=async{
+                        let id=request["peer"].as_str().ok_or("Missing group call")?;
+                        let old=state.groups.get(id).ok_or("Group unavailable")?;
+                        let key=STANDARD.decode(&old.master_key).map_err(|_|"Invalid group key")?;
+                        let info=crate::groups::fetch(&socket,account.aci,account.pni.ok_or("Group credentials unavailable")?,&key).await?;
+                        let mut targets=Vec::new();
+                        let decode=|value:&str|->Option<String>{let raw=STANDARD.decode(value).ok()?;let id=ServiceId::parse_from_service_id_binary(&raw)?;matches!(id,ServiceId::Aci(_)).then(||id.service_id_string())};
+                        if let Some(recipient)=request["recipient"].as_str(){targets.push(decode(recipient).ok_or("Invalid group recipient")?);}
+                        else if let Some(recipients)=request["recipients"].as_array(){for item in recipients{targets.push(decode(item.as_str().ok_or("Invalid group recipient")?).ok_or("Invalid group recipient")?);}}
+                        if targets.is_empty(){targets.extend(info.members.iter().cloned());}
+                        let own=account.aci.service_id_string();let payload=call_content(media_message(&request)?);let timestamp=now()?;
+                        for target in targets{if info.members.contains(&target)&&!state.blocked_peers.contains(&target){let _=send_payload(&api,store,&mut state,&account,&target,None,payload.clone(),timestamp,target==own).await;}}
+                        Ok::<(),&'static str>(())
+                    }.await;
+                    if let Err(message)=result{emit(json!({"event":"error","message":message}));}
                 },
                 Some(request) if request["command"]=="signal" => {
                     let result=if let Some(peer)=request["peer"].as_str(){
                         match media_message(&request){Ok(message)=>send_payload(&api,store,&mut state,&account,peer,None,call_content(message),now()?,false).await,Err(error)=>Err(error)}
                     }else{Err("Missing call recipient")};
                     emit(json!({"event":"signalResult","command":"sent","id":request["id"],"ok":result.is_ok()}));
+                    if let Err(message)=result{emit(json!({"event":"error","message":message}));}
+                },
+                Some(request) if request["command"]=="call" && request["peer"].as_str().is_some_and(|id|id.starts_with("group:"))&&request["action"]=="decline" => {
+                    let result=async{let peer=request["peer"].as_str().ok_or("Missing group")?;let group=state.groups.get(peer).ok_or("Group unavailable")?;let id=request["id"].as_str().and_then(|id|id.parse::<i64>().ok()).ok_or("Invalid ring id")?;
+                        let group_id=STANDARD.decode(peer.strip_prefix("group:").ok_or("Invalid group")?).map_err(|_|"Invalid group id")?;
+                        if !group.members.contains(&account.aci.service_id_string()){return Err("Group unavailable");}
+                        let data=GroupRingMessage{intention:None,response:Some(GroupRingFields{group_id:Some(group_id),kind:Some(2),ring_id:Some(id)})}.encode_to_vec();
+                        let payload=call_content(proto::CallMessage{opaque:Some(proto::call_message::Opaque{data:Some(data),urgency:Some(1)}),..Default::default()});
+                        let own=account.aci.service_id_string();let _=send_payload(&api,store,&mut state,&account,&own,None,payload,now()?,true).await;
+                        emit(json!({"event":"call","id":id.to_string(),"peer":peer,"state":"ended","group":true}));Ok::<(),&'static str>(())}.await;
                     if let Err(message)=result{emit(json!({"event":"error","message":message}));}
                 },
                 Some(request) if request["command"]=="call" => {
@@ -2723,7 +2842,7 @@ mod tests {
         queue_group(&mut demo.state,&peer,false,data.clone());
         queue_group(&mut demo.state,"03030303-0303-0303-0303-030303030303",false,proto::DataMessage{timestamp:Some(124),..data});
         let info=crate::groups::GroupInfo{master_key:STANDARD.encode(key),title:"Synthetic group".into(),revision:3,members:BTreeSet::from([own,peer]),admins:BTreeSet::new(),pending:BTreeSet::new(),timer:0,announcements_only:false,terminated:false};
-        apply_group_messages(&mut demo.state,&id,info);
+        apply_group_messages(&mut demo.state,&id,info,&demo.account.aci.service_id_string());
         let messages:Vec<_>=demo.state.history.iter().filter(|item|item.peer==id).collect();
         assert_eq!(messages.len(),1);
         assert_eq!(messages[0].body,"Group fixture");
@@ -2788,6 +2907,19 @@ mod tests {
         assert_eq!(contacts[1].1,"Second contact");
         blob.pop();
         assert!(parse_contacts(&blob).is_err());
+    }
+
+    #[tokio::test]
+    async fn group_rings_require_known_membership_and_fresh_signaling(){
+        use super::*;
+        let mut demo=Demo::new().await.unwrap();let own=demo.account.aci.service_id_string();let peer=demo.peer.aci.service_id_string();
+        let key=[9u8;32];let id=crate::groups::identifier(&key).unwrap();let group_id=STANDARD.decode(id.strip_prefix("group:").unwrap()).unwrap();
+        let ring=GroupRingMessage{intention:Some(GroupRingFields{group_id:Some(group_id),kind:Some(0),ring_id:Some(-7)}),response:None};
+        let mut signal=json!({"kind":"groupOpaque","peer":peer,"age":2,"opaque":STANDARD.encode(ring.encode_to_vec())});
+        assert!(group_ring_notice(&demo.state,&demo.account,&signal,100_000).is_none());
+        demo.state.groups.insert(id.clone(),crate::groups::GroupInfo{master_key:STANDARD.encode(key),title:"Test".into(),revision:0,members:BTreeSet::from([own,peer]),admins:BTreeSet::new(),pending:BTreeSet::new(),timer:0,announcements_only:false,terminated:false});
+        let notice=group_ring_notice(&demo.state,&demo.account,&signal,100_000).unwrap();assert_eq!(notice["id"],"-7");assert_eq!(notice["peer"],id);assert_eq!(notice["expires"],158_000);
+        signal["age"]=json!(60);assert!(group_ring_notice(&demo.state,&demo.account,&signal,100_000).is_none());
     }
 
     #[tokio::test]
