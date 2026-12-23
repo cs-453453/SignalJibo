@@ -17,17 +17,18 @@ function components(views,self,label){
     list.push(label('forwardTitle','Forward message',640,60,52,1100,'#FFFFFF'));
     list.push(label('forwardHint','Choose a recipient',640,126,30,1100,'#BBC6CA'));
     list.push(label('forwardPage',' ',640,541,26,600,'#BBC6CA'));
-    for(var i=0;i<4;i++)(function(i){touch('forwardPeer'+i,' ',190,164+i*87,900,76,function(){self.chooseForwardPeer(i);});})(i);
-    touch('forwardEarlier','‹',50,500,130,92,function(){self.pageForward(-1);});
-    touch('forwardLater','›',1100,500,130,92,function(){self.pageForward(1);});
+    for(var i=0;i<4;i++)(function(i){touch('forwardPeer'+i,' ',190,164+i*87,900,76,function(){if(self.state==='group')self.selectGroupMember(i);else self.chooseForwardPeer(i);});})(i);
+    touch('forwardEarlier','‹',50,500,130,92,function(){if(self.state==='group')self.pageGroup(-1);else self.pageForward(-1);});
+    touch('forwardLater','›',1100,500,130,92,function(){if(self.state==='group')self.pageGroup(1);else self.pageForward(1);});
     touch('forwardBack','Cancel',180,614,360,84,function(){self.back();});
-    touch('forwardSend','Send',740,614,360,84,function(){self.sendForward();});
+    touch('forwardSend','Send',740,614,360,84,function(){if(self.state==='group')self.groupListAction();else self.sendForward();});
     return list;
 }
 function render(self){
     var list=peers(self),first=self.forwardPage*4;
     function set(id,text){self.view.getComponentById(id).text=text||' ';}
     function show(id,visible){self.show(id,visible);self.show(id+'Label',visible);}
+    set('forwardTitle','Forward message');set('forwardBackLabel','Cancel');set('forwardSendLabel','Send');
     set('forwardHint',self.forwardPeer?'Send this message to '+name(self,self.forwardPeer)+'?':'Choose a recipient');
     set('forwardPage',list.length?(first+1)+'–'+Math.min(first+4,list.length)+' of '+list.length:'No conversations');
     for(var i=0;i<4;i++){var peer=list[first+i];show('forwardPeer'+i,!!peer);set('forwardPeer'+i+'Label',peer?(peer===self.forwardPeer?'✓ ':'')+name(self,peer):'');}

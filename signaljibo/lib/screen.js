@@ -114,7 +114,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
                     label('attachmentStopText','Stop recording',640,555,44,500,'#FFFFFF'),
                     {type:'Button',id:'attachmentStop',assets:[],position:{x:390,y:500},hitArea:{x:0,y:0,width:500,height:110},action:{type:views.ActionData.CALLBACK,data:{callback:function(){if(self.active())self.stopVoiceNote();}}}},
                     {type:'Button',id:'attachmentNext',assets:[],position:{x:440,y:625},hitArea:{x:0,y:0,width:400,height:90},action:{type:views.ActionData.CALLBACK,data:{callback:function(){if(self.active())self.nextAttachment();}}}}]};
-            config.componentConfigs=config.componentConfigs.concat(chatView.components(views,self,label,button,ownIcon),messageView.components(views,self,label),forwardView.components(views,self,label),conversationView.components(views,self,label),groupView.components(views,self,label),player.components(views,self,label));
+            config.componentConfigs=config.componentConfigs.concat(chatView.components(views,self,label,button,ownIcon),messageView.components(views,self,label),forwardView.components(views,self,label),conversationView.components(views,self,label),player.components(views,self,label));
             return config;
         }
         open() {
@@ -139,10 +139,9 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
             var isCall=this.state==='ringing';
             var isMedia=this.state==='video';
             var isAttachment=this.state==='attachment';
-            var isMessage=this.state==='message',isForward=this.state==='forward',isConversation=this.state==='conversation',isGroup=this.state==='group';
-            groupView.names.forEach(function(id){self.show(id,isGroup);});
+            var isMessage=this.state==='message',isForward=this.state==='forward',isConversation=this.state==='conversation'||this.state==='groupMember',isGroup=this.state==='group';
             conversationView.names.forEach(function(id){self.show(id,isConversation);});
-            forwardView.names.forEach(function(id){self.show(id,isForward);});
+            forwardView.names.forEach(function(id){self.show(id,isForward||isGroup);});
             messageView.names.forEach(function(id){self.show(id,isMessage);});
             ATTACHMENT_COMPONENTS.forEach(function(id){self.show(id,isAttachment);});
             var isPlayer=isAttachment&&this.attachmentPreview&&/^(video|audio)\//.test(this.attachmentPreview.type)&&this.attachmentElement;
@@ -246,6 +245,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
         back() {
             if(this.state==='ringing'||this.state==='video')return;
             if(this.state==='attachment'){this.cancelAttachment();return;}
+            if(this.state==='groupMember'){this.groupConfirm=null;this.state='group';this.render();return;}
             if(this.state==='group'){this.state='conversation';this.render();return;}
             if(this.state==='conversation'){this.state='chat';this.render();return;}
             if(this.state==='forward'){this.forwardPeer=null;this.state='message';this.render();return;}
@@ -622,6 +622,7 @@ module.exports = function createScreen(jibo, BeSkill, check, account, chat, back
         openGroupMembers(){this.groupPage=0;this.groupSelected=null;this.groupConfirm=null;this.groupInviting=false;this.state='group';this.render();}
         selectGroupMember(i){this.groupSelected=groupView.rows(this)[this.groupPage*4+i]||null;this.groupConfirm=null;this.render();}
         pageGroup(direction){this.groupPage=Math.max(0,Math.min(Math.ceil(groupView.rows(this).length/4)-1,this.groupPage+direction));this.groupSelected=null;this.groupConfirm=null;this.render();}
+        groupListAction(){if(!this.groupInviting&&this.groupSelected&&this.groupSelected!==this.ownPeer){this.state='groupMember';this.render();return;}this.toggleGroupInviting();}
         toggleGroupInviting(){if(this.groupInviting&&this.groupSelected){this.groupAction('invite','invite',this.groupSelected);return;}this.groupInviting=!this.groupInviting;this.groupPage=0;this.groupSelected=null;this.groupConfirm=null;this.render();}
         confirmGroupRole(){var group=this.groups[this.peer];if(group&&this.groupSelected)this.groupAction('role',group.admins.indexOf(this.groupSelected)>=0?'member':'admin',this.groupSelected);}
         confirmGroupRemove(){if(this.groupSelected)this.groupAction('remove','remove',this.groupSelected);}
